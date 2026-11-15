@@ -246,8 +246,10 @@ export class Bybit {
       try {
         return await this.request<T>('GET', path, params, auth);
       } catch (e) {
+        // HTTP 4xx (кроме 429) — отказ, который повтором не лечится: неверный ключ, запрет по IP или региону.
+        const clientError = e instanceof TransportError && !!e.status && e.status >= 400 && e.status < 500 && e.status !== 429;
         const retriable =
-          e instanceof TransportError || (e instanceof BybitApiError && RETRIABLE_RET_CODES.has(e.retCode));
+          (e instanceof TransportError && !clientError) || (e instanceof BybitApiError && RETRIABLE_RET_CODES.has(e.retCode));
         const pause = READ_BACKOFF_MS[attempt];
         if (!retriable || pause === undefined) throw e;
         log.warn(`Ошибка чтения, повтор через ${pause} мс (попытка ${attempt + 1})`, { error: errText(e) });
