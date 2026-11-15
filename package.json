@@ -1,0 +1,20 @@
+{
+  "name": "opts-verify-strategy",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Bybit BTC daily iron fly verification bot (minimum lot)",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "tsx src/main.ts",
+    "test": "tsx --test \"test/*.test.ts\"",
+    "typecheck": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.0"
+  }
+}
