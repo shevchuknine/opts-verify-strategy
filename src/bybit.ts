@@ -252,7 +252,8 @@ export class Bybit {
           (e instanceof TransportError && !clientError) || (e instanceof BybitApiError && RETRIABLE_RET_CODES.has(e.retCode));
         const pause = READ_BACKOFF_MS[attempt];
         if (!retriable || pause === undefined) throw e;
-        log.warn(`Ошибка чтения, повтор через ${pause} мс (попытка ${attempt + 1})`, { error: errText(e) });
+        // Промежуточные повторы — DEBUG; окончательную неудачу логирует вызывающий код.
+        log.debug(`Ошибка чтения, повтор через ${pause} мс (попытка ${attempt + 1})`, { error: errText(e) });
         await sleep(pause);
         if (e instanceof BybitApiError && e.retCode === 10002 && path !== '/v5/market/time') {
           await this.syncTime().catch(() => undefined);

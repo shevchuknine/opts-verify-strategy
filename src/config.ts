@@ -18,6 +18,7 @@ export interface Config {
   sellRetries: number;
   sellRetryPauseSec: number;
   stateFile: string;
+  logLevel: 'info' | 'debug';
 }
 
 function bool(name: string, raw: string | undefined, required: boolean, def = false): boolean {
@@ -63,6 +64,11 @@ export function loadConfig(envFile = '.env'): Config {
   const entryMinutes = parseHhMm(entryTimeUtc);
   if (entryMinutes >= 8 * 60) throw new Error('ENTRY_TIME_UTC должно быть раньше экспирации 08:00 UTC');
 
+  const logLevel = (e.LOG_LEVEL ?? '').trim().toLowerCase() || 'info';
+  if (logLevel !== 'info' && logLevel !== 'debug') {
+    throw new Error(`LOG_LEVEL должен быть info или debug, получено: "${e.LOG_LEVEL}"`);
+  }
+
   return {
     apiKey,
     apiSecret,
@@ -79,6 +85,7 @@ export function loadConfig(envFile = '.env'): Config {
     sellRetries: num('SELL_RETRIES', e.SELL_RETRIES, 5, { min: 0, int: true }),
     sellRetryPauseSec: num('SELL_RETRY_PAUSE_SEC', e.SELL_RETRY_PAUSE_SEC, 10, { min: 1 }),
     stateFile: (e.STATE_FILE ?? '').trim() || (dryRun ? 'state.dry-run.json' : 'state.json'),
+    logLevel,
   };
 }
 

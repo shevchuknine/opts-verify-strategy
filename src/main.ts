@@ -1,7 +1,7 @@
 import { Bot } from './bot.ts';
 import { Bybit } from './bybit.ts';
 import { loadConfig } from './config.ts';
-import { errText, log } from './log.ts';
+import { errText, log, setLogDebug } from './log.ts';
 import { StateStore } from './state.ts';
 
 async function main(): Promise<void> {
@@ -12,6 +12,7 @@ async function main(): Promise<void> {
     log.error(`Конфигурация: ${errText(e)}`);
     process.exit(1);
   }
+  setLogDebug(cfg.logLevel === 'debug');
 
   const api = new Bybit(cfg.baseUrl, cfg.apiKey, cfg.apiSecret);
   const store = new StateStore(cfg.dryRunNow ? null : cfg.stateFile);
