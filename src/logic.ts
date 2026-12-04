@@ -321,6 +321,74 @@ export function dayResult(fills: readonly Fill[], deliveryPrice: number, deliver
   };
 }
 
+// ---------- теневая позиция (потенциальный PnL при пропуске из-за дорогих крыльев) ----------
+
+/**
+ * Ставки для оценки комиссий Bybit по опционам (справка «Options Trading: Fees Explained»):
+ * торговая = min(ставка × индекс, предел × цена опциона) × объём;
+ * поставка = min(ставка × индекс, предел × внутренняя стоимость) × объём — только по исполненным ногам.
+ */
+export interface FeeRates {
+  /** Ставка taker (все ордера входа — IOC по ask/bid). */
+  tradeRate: number;
+  /** Предел торговой комиссии в долях цены опциона (7% у обычных счетов). */
+  tradeCap: number;
+  /** Ставка поставки (deliveryFeeRate из instruments-info). */
+  deliveryRate: number;
+  /** Предел комиссии за поставку в долях внутренней стоимости (12.5%). */
+  deliveryCap: number;
+}
+
+export const DEFAULT_TAKER_RATE = 0.0003;
+export const TRADE_FEE_CAP = 0.07;
+export const DELIVERY_FEE_CAP = 0.125;
+
+/** Оценка торговой комиссии одного исполнения, $. */
+export function estTradeFee(price: number, indexPrice: number, qty: number, r: FeeRates): number {
+  return Math.min(r.tradeRate * indexPrice, r.tradeCap * price) * qty;
+}
+
+/** Оценка комиссии за поставку по ногам при цене поставки price (она же — индекс для ставки), $. */
+export function estDeliveryFee(legs: readonly Leg[], price: number, r: FeeRates): number {
+  let s = 0;
+  for (const l of legs) {
+    const iv = intrinsic(l.type, l.strike, price);
+    if (iv > 0) s += Math.min(r.deliveryRate * price, r.deliveryCap * iv) * Math.abs(l.qty);
+  }
+  return s;
+}
+
+/** Нога теневого входа: символ, страйк и цена из снимка рынка. */
+export interface ShadowLegQuote {
+  symbol: string;
+  type: OptType;
+  strike: number;
+  price: number;
+}
+
+/**
+ * Условные исполнения теневого входа — как в DRY_RUN: крылья куплены по ask, K0 продан по bid,
+ * объём целиком; комиссии — оценка по ставкам биржи.
+ */
+export function shadowFills(
+  wings: readonly ShadowLegQuote[],
+  sells: readonly ShadowLegQuote[],
+  qty: number,
+  indexPrice: number,
+  r: FeeRates,
+): Fill[] {
+  const fill = (l: ShadowLegQuote, side: Side): Fill => ({
+    symbol: l.symbol,
+    type: l.type,
+    strike: l.strike,
+    side,
+    filledQty: qty,
+    avgPrice: l.price,
+    fee: estTradeFee(l.price, indexPrice, qty, r),
+  });
+  return [...wings.map((w) => fill(w, 'Buy')), ...sells.map((s) => fill(s, 'Sell'))];
+}
+
 /** Округление денежных величин для лога (не для расчётов). */
 export function r2(x: number): number {
   return Number.isFinite(x) ? Math.round(x * 1e4) / 1e4 : x;

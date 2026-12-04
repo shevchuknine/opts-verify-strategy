@@ -340,6 +340,14 @@ export class Bybit {
     return t ? Bybit.ticker(t) : undefined;
   }
 
+  /** Ставка taker по опционам BTC для этого счёта (GET /v5/account/fee-rate); null — поле не пришло. */
+  async getOptionTakerFeeRate(): Promise<number | null> {
+    const res = await this.get<{ list: any[] }>('/v5/account/fee-rate', { category: 'option', baseCoin: 'BTC' }, true);
+    const r = (res.list ?? []).find((x) => x.baseCoin === 'BTC') ?? res.list?.[0];
+    const v = Number(r?.takerFeeRate);
+    return r && Number.isFinite(v) && v >= 0 ? v : null;
+  }
+
   /** Цена поставки по символу; null, если биржа её ещё не опубликовала. */
   async getDeliveryPrice(symbol: string): Promise<{ price: number; time: number } | null> {
     const res = await this.get<{ list: any[] }>('/v5/market/delivery-price', { category: 'option', symbol }, false);

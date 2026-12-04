@@ -10,7 +10,10 @@ import { publicParams, type Config } from './config.ts';
 import { errText, log } from './log.ts';
 import {
   checkQty,
+  DEFAULT_TAKER_RATE,
+  DELIVERY_FEE_CAP,
   dayResult,
+  estDeliveryFee,
   entryMsForDay,
   expiryMsForDay,
   fmtStep,
@@ -24,15 +27,18 @@ import {
   r2,
   selectAtmStrike,
   sellableQty,
+  shadowFills,
   shouldCloseWings,
   skipReason,
+  TRADE_FEE_CAP,
   utcDay,
   wingCandidates,
+  type FeeRates,
   type OptType,
   type Quote,
   type Side,
 } from './logic.ts';
-import { newDayRecord, type DayRecord, type OrderReport, type StateStore } from './state.ts';
+import { newDayRecord, type DayRecord, type OrderReport, type ShadowRecord, type StateStore } from './state.ts';
 
 const EPS = 1e-9;
 const SETTLE_DELAY_MS = 60_000; // начинаем опрашивать расчёт через минуту после 08:00
@@ -161,6 +167,7 @@ export class Bot {
       daysRecorded: Object.keys(s.days).length,
       daysSettled: s.daysSettled,
       cumulativePnl: r2(s.cumulativePnl),
+      potentialCumulativePnl: r2(s.potentialCumulativePnl),
     });
     await this.reconcile();
   }
@@ -258,6 +265,24 @@ export class Bot {
       if (!done) wakes.push({ at: now + SETTLE_RETRY_MS, why: `повторный запрос расчёта ${rec.day}` });
     }
 
+    // Теневые позиции дней, пропущенных из-за дорогих крыльев: расчёт по цене поставки после экспирации.
+    for (const rec of Object.values(days)) {
+      if (rec.shadow?.status !== 'open') continue;
+      const due = rec.expiryMs + SETTLE_DELAY_MS;
+      if (now < due) {
+        wakes.push({ at: due, why: `расчёт тени ${rec.day}` });
+        continue;
+      }
+      let done = false;
+      try {
+        done = await this.settleShadow(rec, rec.shadow);
+      } catch (e) {
+        this.throttledError(`shadow:${rec.day}`, `Расчёт тени ${rec.day}: ошибка: ${errText(e)}`);
+      }
+      now = this.api.now();
+      if (!done) wakes.push({ at: now + SETTLE_RETRY_MS, why: `повторный запрос расчёта тени ${rec.day}` });
+    }
+
     const today = utcDay(now);
     const entryAt = entryMsForDay(today, this.cfg.entryMinutes);
     if (!days[today] && now >= entryAt) {
@@ -312,10 +337,102 @@ export class Bot {
     rec.phase = 'skipped';
     rec.skipReason = reason;
     rec.dayPnl = 0;
+    // С тенью потенциал дня станет известен после её расчёта; без тени он равен факту (0).
+    rec.potentialDayPnl = rec.shadow ? null : 0;
     this.store.state.days[rec.day] = rec;
     this.store.save();
     log.warn(`ПРОПУСК ДНЯ ${rec.day}: ${reason}`);
+    if (rec.shadow) {
+      const sh = rec.shadow;
+      const px = (side: string, type: OptType) => sh.fills.find((f) => f.side === side && f.type === type)!;
+      const w = (t: OptType) => `${px('Buy', t).strike} ask ${px('Buy', t).avgPrice}`;
+      const k = (t: OptType) => `${t === 'Call' ? 'C' : 'P'} bid ${px('Sell', t).avgPrice}`;
+      log.info(
+        `ТЕНЬ ${rec.day}: вход без предела цены крыла — C ${w('Call')}, P ${w('Put')}, продажа K0 ${sh.k0} ${k('Call')}, ${k('Put')}; ` +
+          `кредит ${sh.entry.netCredit} $, комиссии ~${sh.entry.tradeFees} $ (оценка, ставка ${sh.feeRates.tradeRate} — ${sh.feeRates.tradeRateSource}), ` +
+          `maxLoss ${sh.entry.maxLoss} $; расчёт после ${iso(rec.expiryMs + SETTLE_DELAY_MS)}`,
+      );
+      if (!this.cfg.daySummaryOnSkip) return; // DAY_SUMMARY будет один — после расчёта тени
+    }
     this.emitSummary(rec);
+  }
+
+  /** Теневой вход из снимка рынка (без ордеров): исполнения как в DRY_RUN, комиссии — оценка по ставкам биржи. */
+  private async buildShadow(
+    k0: number,
+    wings: { symbol: string; type: OptType; strike: number; price: number }[],
+    sells: { symbol: string; type: OptType; strike: number; price: number }[],
+    indexPrice: number,
+    deliveryRate: number,
+  ): Promise<ShadowRecord> {
+    let tradeRate = DEFAULT_TAKER_RATE;
+    let tradeRateSource = `по умолчанию (${DEFAULT_TAKER_RATE})`;
+    try {
+      const v = await this.api.getOptionTakerFeeRate();
+      if (v !== null) {
+        tradeRate = v;
+        tradeRateSource = 'ставка счёта /v5/account/fee-rate';
+      } else tradeRateSource += ': ставка счёта не пришла';
+    } catch (e) {
+      tradeRateSource += `: ставку счёта получить не удалось (${errText(e)})`;
+    }
+    const feeRates: FeeRates & { tradeRateSource: string } = {
+      tradeRate,
+      tradeCap: TRADE_FEE_CAP,
+      deliveryRate: Number.isFinite(deliveryRate) ? deliveryRate : 0,
+      deliveryCap: DELIVERY_FEE_CAP,
+      tradeRateSource,
+    };
+    const fills = shadowFills(wings, sells, this.cfg.qty, indexPrice, feeRates);
+    const p = premiums(fills);
+    const ml = maxLoss(legsFromFills(fills), p.netCredit - p.fees);
+    return {
+      status: 'open',
+      k0,
+      callWingStrike: wings.find((w) => w.type === 'Call')!.strike,
+      putWingStrike: wings.find((w) => w.type === 'Put')!.strike,
+      indexPrice,
+      feeRates,
+      fills,
+      entry: { netCredit: r2(p.netCredit), tradeFees: r2(p.fees), maxLoss: Number.isFinite(ml) ? r2(ml) : 'UNBOUNDED' },
+      settlement: null,
+      pnl: null,
+    };
+  }
+
+  /** Расчёт тени по цене поставки. true — рассчитана; false — цены поставки ещё нет. */
+  private async settleShadow(rec: DayRecord, sh: ShadowRecord): Promise<boolean> {
+    const legs = legsFromFills(sh.fills);
+    const dp = await this.api.getDeliveryPrice(legs[0]!.symbol);
+    if (!dp) {
+      this.once(`sdp:${rec.day}`, 'info', `Расчёт тени ${rec.day}: цена поставки ещё не опубликована, повтор раз в минуту`);
+      return false;
+    }
+    const deliveryFee = estDeliveryFee(legs, dp.price, sh.feeRates);
+    const res = dayResult(sh.fills, dp.price, deliveryFee);
+    sh.settlement = {
+      deliveryPrice: dp.price,
+      deliveryTime: iso(dp.time),
+      payouts: res.payouts.map((x) => ({ symbol: x.symbol, qty: x.qty, payout: r2(x.payout) })),
+      payoutTotal: r2(res.payoutTotal),
+      netCredit: r2(res.netCredit),
+      tradeFees: r2(res.tradeFees),
+      deliveryFee: r2(deliveryFee),
+      note: 'тень: условные исполнения по снимку рынка, комиссии — оценка по ставкам биржи',
+    };
+    sh.pnl = r2(res.pnl);
+    sh.status = 'settled';
+    rec.potentialDayPnl = sh.pnl;
+    const st = this.store.state;
+    st.potentialCumulativePnl = r2(st.potentialCumulativePnl + res.pnl);
+    this.store.save();
+    log.info(
+      `ИТОГ ТЕНИ ${rec.day}: ${sh.pnl} $ (поставка ${dp.price}, выплаты ${r2(res.payoutTotal)} $, кредит ${r2(res.netCredit)} $, ` +
+        `комиссии ~${r2(res.tradeFees)} $, поставка ~${r2(deliveryFee)} $); итог: ${st.cumulativePnl} $, потенциальный итог: ${st.potentialCumulativePnl} $`,
+    );
+    log.debug(`РАСЧЁТ ТЕНИ ${rec.day} (полностью)`, sh);
+    this.emitSummary(rec);
+    return true;
   }
 
   private fail(rec: DayRecord, msg: string): void {
@@ -413,17 +530,36 @@ export class Bot {
     const used = [atmCall, atmPut, ...callCands.map((k) => inst('Call', k)!), ...putCands.map((k) => inst('Put', k)!)];
     const qtyProblem =
       used.map((i) => checkQty(cfg.qty, Number(i.minOrderQty), Number(i.maxOrderQty), Number(i.qtyStep))).find((x) => x) ?? null;
-    reason = skipReason({
+    const checks = {
       ...time,
       nowMs: api.now(),
       atmFound: true,
       qtyProblem,
       atmCallHasBid: hasBid(tAtmCall),
       atmPutHasBid: hasBid(tAtmPut),
-      callWingStrike: callWingK,
-      putWingStrike: putWingK,
-    });
-    if (reason) return this.skip(rec, reason);
+    };
+    reason = skipReason({ ...checks, callWingStrike: callWingK, putWingStrike: putWingK });
+    if (reason) {
+      // Мешают только крылья (остальные проверки пройдены) — считаем тень: вход без предела цены крыла.
+      // Если у крыла нет ask ни на одном кандидате, тени нет: войти было бы нельзя при любом пределе.
+      if (skipReason(checks) === null) {
+        const shCallK = pickWing(callCands, quoteMap('Call', callCands), Infinity);
+        const shPutK = pickWing(putCands, quoteMap('Put', putCands), Infinity);
+        if (shCallK !== null && shPutK !== null) {
+          const leg = (type: OptType, k: number, price: number) => ({ symbol: inst(type, k)!.symbol, type, strike: k, price });
+          rec.shadow = await this.buildShadow(
+            k0,
+            [leg('Call', shCallK, tick('Call', shCallK)!.ask), leg('Put', shPutK, tick('Put', shPutK)!.ask)],
+            [leg('Call', k0, tAtmCall!.bid), leg('Put', k0, tAtmPut!.bid)],
+            tAtmCall?.indexPrice || underlying,
+            Number(atmCall.deliveryFeeRate),
+          );
+        } else {
+          rec.notes.push('тени нет: у крыла нет ask ни на одном кандидате');
+        }
+      }
+      return this.skip(rec, reason);
+    }
 
     // 3. Маржа до входа. С этого места день считается использованным: запись в файл ДО первого ордера.
     const before = await api.getWallet();
@@ -560,6 +696,7 @@ export class Bot {
       rec.phase = 'skipped';
       rec.skipReason ??= emptyReason;
       rec.dayPnl = 0;
+      rec.potentialDayPnl = 0;
     }
     this.store.save();
   }
@@ -931,6 +1068,7 @@ export class Bot {
     if (!rec.orders.some((o) => o.filledQty > 0)) {
       rec.phase = 'settled';
       rec.dayPnl = 0;
+      rec.potentialDayPnl = 0;
       rec.notes.push('исполненных ордеров не оказалось — рассчитывать нечего');
       this.store.state.daysSettled++;
       this.store.save();
@@ -1013,8 +1151,10 @@ export class Bot {
           .join('; ') || null,
     };
     rec.dayPnl = r2(res.pnl);
+    rec.potentialDayPnl = rec.dayPnl; // день со входом: потенциал = факт
     rec.phase = 'settled';
     this.store.state.cumulativePnl = r2(this.store.state.cumulativePnl + res.pnl);
+    this.store.state.potentialCumulativePnl = r2(this.store.state.potentialCumulativePnl + res.pnl);
     this.store.state.daysSettled++;
     this.store.save();
 
@@ -1031,7 +1171,8 @@ export class Bot {
     log.debug(`РАСЧЁТ ${rec.day} (полностью)`, rec.settlement);
     log.info(
       `ИТОГ ДНЯ ${rec.day}: ${rec.dayPnl} $ (${parts.join(', ')}); ` +
-        `накопленный итог: ${this.store.state.cumulativePnl} $ за ${this.store.state.daysSettled} дн.`,
+        `накопленный итог: ${this.store.state.cumulativePnl} $ за ${this.store.state.daysSettled} дн.; ` +
+        `потенциальный итог: ${this.store.state.potentialCumulativePnl} $`,
     );
     this.emitSummary(rec);
     return true;
@@ -1050,6 +1191,9 @@ export class Bot {
       settlement: rec.settlement,
       dayPnl: rec.dayPnl,
       cumulativePnl: this.store.state.cumulativePnl,
+      potentialDayPnl: rec.potentialDayPnl ?? null,
+      potentialCumulativePnl: this.store.state.potentialCumulativePnl,
+      shadow: rec.shadow ?? null,
       daysSettled: this.store.state.daysSettled,
       notes: rec.notes,
       errors: rec.errors,

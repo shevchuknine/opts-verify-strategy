@@ -19,6 +19,11 @@ export interface Config {
   sellRetryPauseSec: number;
   stateFile: string;
   logLevel: 'info' | 'debug';
+  /**
+   * Пропуск из-за дорогих крыльев с теневой позицией: true — DAY_SUMMARY пишется дважды (в момент
+   * пропуска и после расчёта тени), false — один раз, после расчёта тени.
+   */
+  daySummaryOnSkip: boolean;
 }
 
 function bool(name: string, raw: string | undefined, required: boolean, def = false): boolean {
@@ -86,6 +91,7 @@ export function loadConfig(envFile = '.env'): Config {
     sellRetryPauseSec: num('SELL_RETRY_PAUSE_SEC', e.SELL_RETRY_PAUSE_SEC, 10, { min: 1 }),
     stateFile: (e.STATE_FILE ?? '').trim() || (dryRun ? 'state.dry-run.json' : 'state.json'),
     logLevel,
+    daySummaryOnSkip: bool('DAY_SUMMARY_ON_SKIP', e.DAY_SUMMARY_ON_SKIP, false, true),
   };
 }
 
