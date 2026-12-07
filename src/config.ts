@@ -21,11 +21,6 @@ export interface Config {
   logLevel: 'info' | 'debug';
   /** Отметка времени в начале каждой строки лога (на Railway не нужна — время ставит платформа). */
   logTimestamps: boolean;
-  /**
-   * Пропуск из-за дорогих крыльев с теневой позицией: true — DAY_SUMMARY пишется дважды (в момент
-   * пропуска и после расчёта тени), false — один раз, после расчёта тени.
-   */
-  daySummaryOnSkip: boolean;
 }
 
 function bool(name: string, raw: string | undefined, required: boolean, def = false): boolean {
@@ -94,7 +89,6 @@ export function loadConfig(envFile = '.env'): Config {
     stateFile: (e.STATE_FILE ?? '').trim() || (dryRun ? 'state.dry-run.json' : 'state.json'),
     logLevel,
     logTimestamps: bool('LOG_TIMESTAMPS', e.LOG_TIMESTAMPS, false, false),
-    daySummaryOnSkip: bool('DAY_SUMMARY_ON_SKIP', e.DAY_SUMMARY_ON_SKIP, false, true),
   };
 }
 
