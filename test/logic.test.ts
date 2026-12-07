@@ -13,14 +13,13 @@ import {
   maxLoss,
   nextDay,
   parseHhMm,
-  pickWing,
   premiums,
   selectAtmStrike,
   sellableQty,
   shouldCloseWings,
   skipReason,
   utcDay,
-  wingCandidates,
+  wingStrike,
   type Fill,
   type Quote,
 } from '../src/logic.ts';
@@ -69,46 +68,28 @@ test('K0: ближайший страйк, при равенстве — мен�
   assert.equal(selectAtmStrike(STRIKES, NaN), null);
 });
 
-test('кандидаты на крыло: точный страйк и 4 шага дальше', () => {
-  assert.deepEqual(wingCandidates(STRIKES, 65250, 1500, 'Call', 4), [66750, 67000, 67250, 67500, 67750]);
-  assert.deepEqual(wingCandidates(STRIKES, 65250, 1500, 'Put', 4), [63500, 63000, 62500, 62000, 61500]);
+test('страйк крыла: ровно K0±distance', () => {
+  assert.equal(wingStrike(STRIKES, 65250, 1500, 'Call'), 66750);
+  assert.equal(wingStrike(STRIKES, 65250, 1500, 'Put'), 63500);
 });
 
-test('кандидаты на крыло: нет точного страйка — ближайший более дальний, никогда не ближе', () => {
-  // K0=70000: 71500 нет -> 71750; 68500 есть.
-  assert.deepEqual(wingCandidates(STRIKES, 70000, 1500, 'Call', 4), [71750, 72250, 72500, 73500, 74000]);
-  // K0=65000 пут: 63500 есть. K0=64750: 63250 нет -> 63000.
-  assert.deepEqual(wingCandidates(STRIKES, 64750, 1500, 'Put', 2), [63000, 62500, 62000]);
-  for (const k of wingCandidates(STRIKES, 64750, 1500, 'Put', 4)) assert.ok(k <= 64750 - 1500);
-  for (const k of wingCandidates(STRIKES, 70000, 1500, 'Call', 4)) assert.ok(k >= 70000 + 1500);
+test('страйк крыла: нет точного — ближайший более дальний, никогда не ближе', () => {
+  assert.equal(wingStrike(STRIKES, 70000, 1500, 'Call'), 71750); // 71500 нет
+  assert.equal(wingStrike(STRIKES, 64750, 1500, 'Put'), 63000); // 63250 нет
 });
 
-test('кандидаты на крыло: край сетки страйков', () => {
-  assert.deepEqual(wingCandidates(STRIKES, 76000, 1500, 'Call', 4), []);
-  assert.deepEqual(wingCandidates(STRIKES, 75000, 1500, 'Call', 4), [77000]);
-  assert.deepEqual(wingCandidates(STRIKES, 57000, 1500, 'Put', 4), []);
-  assert.deepEqual(wingCandidates(STRIKES, 65250, 1500, 'Call', 0), [66750]);
+test('страйк крыла: край сетки страйков', () => {
+  assert.equal(wingStrike(STRIKES, 76000, 1500, 'Call'), null);
+  assert.equal(wingStrike(STRIKES, 75000, 1500, 'Call'), 77000);
+  assert.equal(wingStrike(STRIKES, 57000, 1500, 'Put'), null);
 });
 
-test('покупаемость крыла и выбор по котировкам', () => {
-  assert.equal(isWingBuyable(q(20, 30), 30), true);
-  assert.equal(isWingBuyable(q(20, 35), 30), false);
-  assert.equal(isWingBuyable(q(20, 0), 30), false); // ask отсутствует
-  assert.equal(isWingBuyable(q(20, 25, 1, 0), 30), false); // нет объёма
-  assert.equal(isWingBuyable(undefined, 30), false);
-
-  const cands = [66750, 67000, 67250, 67500, 67750];
-  const quotes = new Map<number, Quote>([
-    [66750, q(100, 105)],
-    [67000, q(65, 70)],
-    [67250, q(0, 0)],
-    [67500, q(20, 25)],
-    [67750, q(10, 15)],
-  ]);
-  assert.equal(pickWing(cands, quotes, 30), 67500);
-  assert.equal(pickWing(cands, quotes, 10), null);
-  assert.equal(pickWing(cands.slice(0, 3), quotes, 30), null); // дальше 2 шагов не смотрим
-  assert.equal(pickWing([], quotes, 30), null);
+test('покупаемость крыла: нужен ask с объёмом, предела цены нет', () => {
+  assert.equal(isWingBuyable(q(20, 30)), true);
+  assert.equal(isWingBuyable(q(20, 5000)), true); // любая цена
+  assert.equal(isWingBuyable(q(20, 0)), false); // ask отсутствует
+  assert.equal(isWingBuyable(q(20, 25, 1, 0)), false); // нет объёма
+  assert.equal(isWingBuyable(undefined), false);
 });
 
 test('наличие bid', () => {

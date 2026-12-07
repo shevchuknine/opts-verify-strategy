@@ -19,7 +19,6 @@ import {
   legsFromFills,
   maxLoss,
   nextDay,
-  pickWing,
   premiums,
   r2,
   selectAtmStrike,
@@ -27,9 +26,8 @@ import {
   shouldCloseWings,
   skipReason,
   utcDay,
-  wingCandidates,
+  wingStrike,
   type OptType,
-  type Quote,
   type Side,
 } from './logic.ts';
 import { newDayRecord, type DayRecord, type OrderReport, type StateStore } from './state.ts';
@@ -365,18 +363,13 @@ export class Bot {
       return this.skip(rec, skipReason({ ...time, nowMs: api.now(), atmFound: false })!);
     }
 
-    const callCands = wingCandidates(callStrikes, k0, cfg.wingDistance, 'Call', cfg.wingMaxSteps);
-    const putCands = wingCandidates(putStrikes, k0, cfg.wingDistance, 'Put', cfg.wingMaxSteps);
-    const quoteMap = (type: OptType, strikes: number[]) =>
-      new Map<number, Quote>(strikes.flatMap((k) => {
-        const t = tickers.get(inst(type, k)?.symbol ?? '');
-        return t ? [[k, t] as [number, Quote]] : [];
-      }));
-    const callWingK = pickWing(callCands, quoteMap('Call', callCands), cfg.wingMaxPrice);
-    const putWingK = pickWing(putCands, quoteMap('Put', putCands), cfg.wingMaxPrice);
+    const tick = (type: OptType, k: number | null) => (k === null ? undefined : tickers.get(inst(type, k)?.symbol ?? ''));
+    const callWingCand = wingStrike(callStrikes, k0, cfg.wingDistance, 'Call');
+    const putWingCand = wingStrike(putStrikes, k0, cfg.wingDistance, 'Put');
+    const callWingK = isWingBuyable(tick('Call', callWingCand)) ? callWingCand : null;
+    const putWingK = isWingBuyable(tick('Put', putWingCand)) ? putWingCand : null;
     const tAtmCall = tickers.get(atmCall.symbol);
     const tAtmPut = tickers.get(atmPut.symbol);
-    const tick = (type: OptType, k: number | null) => (k === null ? undefined : tickers.get(inst(type, k)?.symbol ?? ''));
 
     rec.snapshot = {
       time: iso(api.now()),
@@ -386,12 +379,10 @@ export class Bot {
       k0,
       callWingStrike: callWingK,
       putWingStrike: putWingK,
-      callWingCandidates: callCands,
-      putWingCandidates: putCands,
       atmCall: quoteOf(tAtmCall),
       atmPut: quoteOf(tAtmPut),
-      callWing: quoteOf(tick('Call', callWingK)),
-      putWing: quoteOf(tick('Put', putWingK)),
+      callWing: quoteOf(tick('Call', callWingCand)),
+      putWing: quoteOf(tick('Put', putWingCand)),
       atmIv: {
         callMarkIv: tAtmCall?.markIv ?? null,
         putMarkIv: tAtmPut?.markIv ?? null,
@@ -403,14 +394,17 @@ export class Bot {
       filters: { tickSize: atmCall.tickSize, minOrderQty: atmCall.minOrderQty, qtyStep: atmCall.qtyStep, settleCoin: atmCall.settleCoin },
     };
     const ba = (t: Ticker | undefined) => (t ? `${t.bid}/${t.ask}` : 'нет');
-    const wingAsk = (type: OptType, k: number | null) => (k === null ? 'нет' : `${k} ask ${tick(type, k)?.ask ?? 'нет'}`);
+    const wingAsk = (type: OptType, k: number | null) => {
+      const t = tick(type, k);
+      return k === null ? 'нет страйка' : `${k} ask ${t?.ask || 'нет'} x${t?.askSize ?? 0}`;
+    };
     log.info(
       `Рынок: underlying ${r2(underlying)}, K0 ${k0} (C ${ba(tAtmCall)}, P ${ba(tAtmPut)}), ` +
-        `крылья C ${wingAsk('Call', callWingK)}, P ${wingAsk('Put', putWingK)}, до экспирации ${rec.snapshot.minutesToExpiry} мин`,
+        `крылья C ${wingAsk('Call', callWingCand)}, P ${wingAsk('Put', putWingCand)}, до экспирации ${rec.snapshot.minutesToExpiry} мин`,
     );
     log.debug('Перед входом: рынок и выбранные страйки', rec.snapshot);
 
-    const used = [atmCall, atmPut, ...callCands.map((k) => inst('Call', k)!), ...putCands.map((k) => inst('Put', k)!)];
+    const used = [atmCall, atmPut, inst('Call', callWingCand ?? NaN), inst('Put', putWingCand ?? NaN)].filter((i): i is Instrument => !!i);
     const qtyProblem =
       used.map((i) => checkQty(cfg.qty, Number(i.minOrderQty), Number(i.maxOrderQty), Number(i.qtyStep))).find((x) => x) ?? null;
     reason = skipReason({
@@ -438,8 +432,8 @@ export class Bot {
     let sellsComplete = false;
     try {
       // 4a. Крылья. Пут-крыло покупаем, только если колл-крыло куплено полностью.
-      const callWing = await this.buyWing(rec, 'Call', callCands, inst);
-      const putWing = callWing?.complete ? await this.buyWing(rec, 'Put', putCands, inst) : null;
+      const callWing = await this.buyWing(rec, inst('Call', callWingK!)!);
+      const putWing = callWing?.complete ? await this.buyWing(rec, inst('Put', putWingK!)!) : null;
       wingsComplete = !!callWing?.complete && !!putWing?.complete;
 
       if (!wingsComplete) {
@@ -565,50 +559,29 @@ export class Bot {
   }
 
   /**
-   * Покупка одного крыла. Идём от ближнего кандидата к дальнему; по каждому — свежий ask,
-   * до двух попыток (если ask успели забрать). Частично купленное крыло не «добираем» другим страйком.
+   * Покупка одного крыла на выбранном страйке: свежий ask, до двух попыток IOC по ask
+   * (если ask успели забрать). Предела цены нет. Другой страйк не пробуем.
    */
-  private async buyWing(
-    rec: DayRecord,
-    type: OptType,
-    candidates: number[],
-    inst: (type: OptType, strike: number) => Instrument | undefined,
-  ): Promise<{ inst: Instrument; filled: number; complete: boolean } | null> {
+  private async buyWing(rec: DayRecord, i: Instrument): Promise<{ inst: Instrument; filled: number; complete: boolean } | null> {
     const { cfg, api } = this;
-    const step = (i: Instrument) => Number(i.qtyStep);
-    let n = 0;
-    // Отклонённые кандидаты собираются в одну строку (раньше — строка на каждого).
-    const rejected: string[] = [];
-    const reportRejected = () => {
-      if (!rejected.length) return;
-      const limit = Number.isFinite(cfg.wingMaxPrice) ? cfg.wingMaxPrice : 'не применяется';
-      log.info(`Крыло ${type}: не подошли (предел ${limit}): ${rejected.join('; ')}`);
-    };
-    for (const strike of candidates) {
-      const i = inst(type, strike)!;
-      let filled = 0;
-      for (let attempt = 0; attempt < 2; attempt++) {
-        const t = await this.readDuringEntry(() => api.getTicker(i.symbol));
-        if (!isWingBuyable(t, cfg.wingMaxPrice)) {
-          rejected.push(`${strike} ask ${t?.ask ?? 'нет'} x${t?.askSize ?? 0}${attempt ? ' (2-я попытка)' : ''}`);
-          break;
-        }
-        const remaining = Number((cfg.qty - filled).toFixed(10));
-        const rep = await this.limitIoc(rec, i, `W${type[0]}${++n}`, 'Buy', t!.ask, remaining);
-        filled = Number((filled + rep.filledQty).toFixed(10));
-        if (filled >= cfg.qty - EPS) {
-          reportRejected();
-          return { inst: i, filled, complete: true };
-        }
+    const type = i.type;
+    let filled = 0;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const t = await this.readDuringEntry(() => api.getTicker(i.symbol));
+      if (!isWingBuyable(t)) {
+        log.info(`Крыло ${i.symbol}: нет ask с объёмом (ask ${t?.ask || 'нет'} x${t?.askSize ?? 0})${attempt ? ', 2-я попытка' : ''}`);
+        break;
       }
-      if (filled > step(i) / 2) {
-        reportRejected();
-        this.fail(rec, `крыло ${i.symbol} куплено частично: ${filled} из ${cfg.qty}`);
-        return { inst: i, filled, complete: false };
-      }
+      const remaining = Number((cfg.qty - filled).toFixed(10));
+      const rep = await this.limitIoc(rec, i, `W${type[0]}${attempt + 1}`, 'Buy', t!.ask, remaining);
+      filled = Number((filled + rep.filledQty).toFixed(10));
+      if (filled >= cfg.qty - EPS) return { inst: i, filled, complete: true };
     }
-    reportRejected();
-    log.warn(`Крыло ${type}: ни один из кандидатов купить не удалось`, { candidates });
+    if (filled > Number(i.qtyStep) / 2) {
+      this.fail(rec, `крыло ${i.symbol} куплено частично: ${filled} из ${cfg.qty}`);
+      return { inst: i, filled, complete: false };
+    }
+    log.warn(`Крыло ${type}: купить ${i.symbol} не удалось`);
     return null;
   }
 

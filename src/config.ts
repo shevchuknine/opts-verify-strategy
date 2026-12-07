@@ -10,9 +10,6 @@ export interface Config {
   entryTimeUtc: string;
   entryMinutes: number;
   wingDistance: number;
-  /** Предел цены крыла, $. Infinity в DRY_RUN_NOW — предел не применяется. */
-  wingMaxPrice: number;
-  wingMaxSteps: number;
   qty: number;
   minMinutesToExpiry: number;
   sellRetries: number;
@@ -58,10 +55,6 @@ export function loadConfig(envFile = '.env'): Config {
     throw new Error('BYBIT_API_KEY и BYBIT_API_SECRET должны быть заданы в .env (нужны и в DRY_RUN: баланс, позиции, ордера читаются по-настоящему)');
   }
 
-  // В разовом проходе DRY_RUN_NOW предел цены крыла не применяется вовсе (вне окна входа крылья
-  // дороже, и с пределом проход не показать). Во всех остальных режимах — значение из .env.
-  const wingMaxPrice = dryRunNow ? Infinity : num('WING_MAX_PRICE', e.WING_MAX_PRICE, 30, { min: 0.0001 });
-
   const entryTimeUtc =(e.ENTRY_TIME_UTC ?? '05:45').trim();
   const entryMinutes = parseHhMm(entryTimeUtc);
   if (entryMinutes >= 8 * 60) throw new Error('ENTRY_TIME_UTC должно быть раньше экспирации 08:00 UTC');
@@ -80,8 +73,6 @@ export function loadConfig(envFile = '.env'): Config {
     entryTimeUtc,
     entryMinutes,
     wingDistance: num('WING_DISTANCE', e.WING_DISTANCE, 1500, { min: 1 }),
-    wingMaxPrice,
-    wingMaxSteps: num('WING_MAX_STEPS', e.WING_MAX_STEPS, 4, { min: 0, int: true }),
     qty: num('ORDER_QTY', e.ORDER_QTY, 0.01, { min: 0.0000001 }),
     minMinutesToExpiry: num('MIN_MINUTES_TO_EXPIRY', e.MIN_MINUTES_TO_EXPIRY, 75, { min: 1 }),
     sellRetries: num('SELL_RETRIES', e.SELL_RETRIES, 5, { min: 0, int: true }),
@@ -95,5 +86,5 @@ export function loadConfig(envFile = '.env'): Config {
 /** Параметры для лога при старте — без ключей. */
 export function publicParams(c: Config): Record<string, unknown> {
   const { apiKey: _k, apiSecret: _s, entryMinutes: _m, ...rest } = c;
-  return { ...rest, wingMaxPrice: c.dryRunNow ? 'не применяется (DRY_RUN_NOW)' : c.wingMaxPrice };
+  return rest;
 }
