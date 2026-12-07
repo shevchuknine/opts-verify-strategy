@@ -4,6 +4,7 @@
     "buildCommand": "npm run build"
   },
   "deploy": {
-    "startCommand": "npm start"
+    "startCommand": "exec node --enable-source-maps dist/main.js",
+    "drainingSeconds": 120
   }
 }
