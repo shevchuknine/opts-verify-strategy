@@ -3,12 +3,6 @@ import assert from 'node:assert/strict';
 import {
   checkQty,
   dayResult,
-  DELIVERY_FEE_CAP,
-  estDeliveryFee,
-  estTradeFee,
-  shadowFills,
-  TRADE_FEE_CAP,
-  type FeeRates,
   entryMsForDay,
   expiryMsForDay,
   floorToStep,
@@ -289,44 +283,4 @@ test('итог дня: одиночное крыло и день без сдел
   const none = dayResult([], 65000, 0);
   assert.equal(none.pnl, 0);
   assert.deepEqual(none.payouts, []);
-});
-
-const RATES: FeeRates = { tradeRate: 0.0003, tradeCap: TRADE_FEE_CAP, deliveryRate: 0.00015, deliveryCap: DELIVERY_FEE_CAP };
-
-test('оценка комиссий: торговая с пределом 7% цены, поставка только по исполненным ногам', () => {
-  // Пример из справки Bybit (maker 0.02%): min(0.02% × 42000, 7% × 3000) × 0.3 = 2.52; при цене 30 — предел: 0.63.
-  const maker = { ...RATES, tradeRate: 0.0002 };
-  near(estTradeFee(3000, 42000, 0.3, maker), 2.52, 1e-9);
-  near(estTradeFee(30, 42000, 0.3, maker), 0.63, 1e-9);
-  // Дешёвое крыло: 7% × 45 = 3.15 < 0.03% × 92000 = 27.6.
-  near(estTradeFee(45, 92000, 0.01, RATES), 0.0315);
-  near(estTradeFee(410, 92000, 0.01, RATES), 0.276);
-  const legs = legsFromFills(shadowFills(
-    [{ symbol: 'C94000', type: 'Call', strike: 94000, price: 45 }, { symbol: 'P91000', type: 'Put', strike: 91000, price: 38 }],
-    [{ symbol: 'C92500', type: 'Call', strike: 92500, price: 410 }, { symbol: 'P92500', type: 'Put', strike: 92500, price: 560 }],
-    0.01, 92000, RATES,
-  ));
-  // Поставка 92900: исполнен только проданный колл K0 (внутр. 400): min(0.015% × 92900, 12.5% × 400) × 0.01.
-  near(estDeliveryFee(legs, 92900, RATES), Math.min(0.00015 * 92900, 50) * 0.01);
-  // Почти у денег — предел 12.5% внутренней стоимости: min(13.94, 12.5% × 10) × 0.01.
-  near(estDeliveryFee(legs, 92510, RATES), 1.25 * 0.01);
-  near(estDeliveryFee(legs, 92500, RATES), 0);
-});
-
-test('тень: условный iron fly из снимка — крылья по ask, K0 по bid, итог через dayResult', () => {
-  const fills = shadowFills(
-    [{ symbol: 'C94000', type: 'Call', strike: 94000, price: 45 }, { symbol: 'P91000', type: 'Put', strike: 91000, price: 38 }],
-    [{ symbol: 'C92500', type: 'Call', strike: 92500, price: 410 }, { symbol: 'P92500', type: 'Put', strike: 92500, price: 560 }],
-    0.01, 92000, RATES,
-  );
-  assert.equal(fills.length, 4);
-  assert.deepEqual(fills.map((f) => f.side), ['Buy', 'Buy', 'Sell', 'Sell']);
-  const p = premiums(fills);
-  near(p.netCredit, 8.87);
-  near(p.fees, 0.0315 + 0.0266 + 0.276 + 0.276);
-  const legs = legsFromFills(fills);
-  near(maxLoss(legs, p.netCredit - p.fees), 15 - 8.87 + p.fees);
-  const r = dayResult(fills, 92900, estDeliveryFee(legs, 92900, RATES));
-  near(r.payoutTotal, -4);
-  near(r.pnl, 8.87 - p.fees - 4 - 0.00015 * 92900 * 0.01);
 });

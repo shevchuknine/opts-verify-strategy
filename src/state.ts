@@ -2,7 +2,7 @@
 // и хранит накопленный итог. Запись атомарная (временный файл + переименование).
 
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import type { FeeRates, Fill, OptType, Side } from './logic.ts';
+import type { OptType, Side } from './logic.ts';
 
 export interface OrderReport {
   /** Назначение ордера: WC/WP — крыло колл/пут, SC/SP — продажа колл/пут K0, XC/XP — закрытие крыла. */
@@ -34,23 +34,6 @@ export interface OrderReport {
 
 export type Phase = 'entering' | 'open' | 'skipped' | 'settled';
 
-/**
- * Теневая позиция дня, пропущенного из-за дорогих крыльев: что было бы при входе без предела цены крыла.
- * Ордеров нет; исполнения условные (как в DRY_RUN), комиссии — оценка по ставкам биржи.
- */
-export interface ShadowRecord {
-  status: 'open' | 'settled';
-  k0: number;
-  callWingStrike: number;
-  putWingStrike: number;
-  indexPrice: number;
-  feeRates: FeeRates & { tradeRateSource: string };
-  fills: Fill[];
-  entry: { netCredit: number; tradeFees: number; maxLoss: number | 'UNBOUNDED' };
-  settlement: Record<string, unknown> | null;
-  pnl: number | null;
-}
-
 export interface DayRecord {
   day: string;
   dryRun: boolean;
@@ -66,17 +49,11 @@ export interface DayRecord {
   entry: Record<string, unknown> | null;
   settlement: Record<string, unknown> | null;
   dayPnl: number | null;
-  /** Потенциальный PnL дня: факт, а для пропуска из-за дорогих крыльев — итог тени (null, пока тень не рассчитана). */
-  potentialDayPnl?: number | null;
-  /** Теневая позиция; поля нет в записях до её появления. */
-  shadow?: ShadowRecord | null;
 }
 
 export interface State {
   version: 1;
   cumulativePnl: number;
-  /** Потенциальный итог: факт + тени. В старых файлах поля нет — стартует с cumulativePnl. */
-  potentialCumulativePnl: number;
   daysSettled: number;
   days: Record<string, DayRecord>;
 }
@@ -96,8 +73,6 @@ export function newDayRecord(day: string, dryRun: boolean, expiryMs: number): Da
     entry: null,
     settlement: null,
     dayPnl: null,
-    potentialDayPnl: null,
-    shadow: null,
   };
 }
 
@@ -106,15 +81,21 @@ export class StateStore {
 
   /** path=null — состояние только в памяти (разовый прогон DRY_RUN_NOW). */
   constructor(private readonly path: string | null) {
-    this.state = { version: 1, cumulativePnl: 0, potentialCumulativePnl: 0, daysSettled: 0, days: {} };
+    this.state = { version: 1, cumulativePnl: 0, daysSettled: 0, days: {} };
     if (path && existsSync(path)) {
       // Повреждённый файл — намеренно фатальная ошибка: без состояния возможен повторный вход.
       const parsed = JSON.parse(readFileSync(path, 'utf8')) as State;
       if (parsed.version !== 1 || typeof parsed.days !== 'object' || parsed.days === null) {
         throw new Error(`Файл состояния ${path} имеет неизвестный формат`);
       }
-      // До появления тени потенциальный итог совпадал с фактическим.
-      parsed.potentialCumulativePnl ??= parsed.cumulativePnl;
+      // Файлы версий с теневым PnL (декабрь 2026): поля больше не используются — убираем при чтении,
+      // при следующем сохранении они исчезнут из файла. Формат остаётся version 1.
+      const legacy = parsed as unknown as Record<string, unknown>;
+      delete legacy.potentialCumulativePnl;
+      for (const d of Object.values(parsed.days) as unknown as Record<string, unknown>[]) {
+        delete d.shadow;
+        delete d.potentialDayPnl;
+      }
       this.state = parsed;
     }
   }
