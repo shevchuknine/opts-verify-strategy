@@ -117,38 +117,21 @@ export function selectAtmStrike(strikes: readonly number[], underlying: number):
 }
 
 /**
- * Кандидаты на крыло в порядке предпочтения. Первый — страйк ровно K0±distance,
- * а если его нет, ближайший более дальний. Затем ещё не более maxExtraSteps более дальних.
- * Страйки ближе, чем distance, не возвращаются никогда.
+ * Страйк крыла: ровно K0±distance, а если его нет в листинге — ближайший более дальний.
+ * Страйки ближе, чем distance, не возвращаются никогда. null — подходящего страйка нет.
  */
-export function wingCandidates(
-  strikes: readonly number[],
-  k0: number,
-  distance: number,
-  type: OptType,
-  maxExtraSteps: number,
-): number[] {
+export function wingStrike(strikes: readonly number[], k0: number, distance: number, type: OptType): number | null {
   const uniq = [...new Set(strikes)];
   const sorted =
     type === 'Call'
       ? uniq.filter((k) => k >= k0 + distance - EPS).sort((a, b) => a - b)
       : uniq.filter((k) => k <= k0 - distance + EPS && k > 0).sort((a, b) => b - a);
-  return sorted.slice(0, 1 + Math.max(0, maxExtraSteps));
+  return sorted[0] ?? null;
 }
 
-/** Можно ли купить крыло по этой котировке: ask есть, не дороже предела, есть объём. */
-export function isWingBuyable(q: Quote | undefined, maxPrice: number): boolean {
-  return !!q && q.ask > 0 && q.askSize > 0 && q.ask <= maxPrice + EPS;
-}
-
-/** Первый кандидат, который можно купить; null, если такого нет. */
-export function pickWing(
-  candidates: readonly number[],
-  quoteByStrike: ReadonlyMap<number, Quote>,
-  maxPrice: number,
-): number | null {
-  for (const k of candidates) if (isWingBuyable(quoteByStrike.get(k), maxPrice)) return k;
-  return null;
+/** Можно ли купить крыло по этой котировке: ask есть и на нём есть объём. Предела цены нет. */
+export function isWingBuyable(q: Quote | undefined): boolean {
+  return !!q && q.ask > 0 && q.askSize > 0;
 }
 
 export function hasBid(q: Quote | undefined): boolean {
@@ -195,8 +178,8 @@ export function skipReason(i: SkipInput): string | null {
   if (i.qtyProblem) return `объём не проходит фильтр инструмента: ${i.qtyProblem}`;
   if (i.atmCallHasBid === false) return 'нет bid у продаваемого колла K0';
   if (i.atmPutHasBid === false) return 'нет bid у продаваемого пута K0';
-  if (i.callWingStrike === null) return 'нет доступного колл-крыла (ask отсутствует или выше предела)';
-  if (i.putWingStrike === null) return 'нет доступного пут-крыла (ask отсутствует или выше предела)';
+  if (i.callWingStrike === null) return 'нет доступного колл-крыла (нет страйка или нет ask с объёмом)';
+  if (i.putWingStrike === null) return 'нет доступного пут-крыла (нет страйка или нет ask с объёмом)';
   return null;
 }
 
