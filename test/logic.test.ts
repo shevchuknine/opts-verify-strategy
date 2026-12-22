@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   checkQty,
   dayResult,
+  depthOf,
   entryMsForDay,
   expiryMsForDay,
   floorToStep,
@@ -14,11 +15,15 @@ import {
   nextDay,
   parseHhMm,
   premiums,
+  qtyForCapital,
   selectAtmStrike,
   sellableQty,
   shouldCloseWings,
+  sizeByDepth,
   skipReason,
+  usableLevels,
   utcDay,
+  walkBook,
   wingStrike,
   type Fill,
   type Quote,
@@ -55,6 +60,44 @@ test('шаги цены и объёма', () => {
   assert.match(checkQty(0.015, 0.01, 500, 0.01)!, /не кратен/);
   assert.match(checkQty(501, 0.01, 500, 0.01)!, /больше максимального/);
   assert.match(checkQty(0, 0.01, 500, 0.01)!, /положительным/);
+});
+
+test('максимальный размер по депозиту: целые лоты вниз', () => {
+  assert.equal(qtyForCapital(500, 25, 0.01), 0.2);
+  assert.equal(qtyForCapital(149, 25, 0.01), 0.05);
+  assert.equal(qtyForCapital(24.99, 25, 0.01), 0);
+  assert.equal(qtyForCapital(0, 25, 0.01), 0);
+  assert.equal(qtyForCapital(0.3 * 25, 2.5, 0.01), 0.03); // 7.5/2.5 без потери лота на плавающей точке
+  assert.equal(qtyForCapital(500, 25, 0.1), 0.2);
+  assert.equal(qtyForCapital(375, 25, 0.1), 0.1); // 0.15 при шаге 0.1
+});
+
+test('глубина: лучший уровень + levelsAway, пустые уровни не считаются', () => {
+  const book = [{ price: 20, size: 0.1 }, { price: 25, size: 0.2 }, { price: 40, size: 5 }];
+  assert.deepEqual(usableLevels(book, 0), book.slice(0, 1));
+  assert.deepEqual(usableLevels(book, 1), book.slice(0, 2));
+  assert.deepEqual(usableLevels(book, 24), book); // стакан короче лимита
+  assert.deepEqual(usableLevels([{ price: 0, size: 0 }, ...book], 0), book.slice(0, 1));
+  assert.equal(depthOf(book.slice(0, 2)), 0.3);
+  assert.equal(depthOf([]), 0);
+});
+
+test('проход по стакану: средняя цена и нехватка объёма', () => {
+  const book = [{ price: 20, size: 0.1 }, { price: 25, size: 0.2 }];
+  assert.deepEqual(walkBook(book, 0.05), { filled: 0.05, avgPrice: 20 });
+  const w = walkBook(book, 0.2);
+  assert.equal(w.filled, 0.2);
+  near(w.avgPrice, 22.5);
+  assert.equal(walkBook(book, 1).filled, 0.3);
+  assert.deepEqual(walkBook([], 1), { filled: 0, avgPrice: 0 });
+});
+
+test('размер по стакану: решает самая тонкая нога', () => {
+  const legs = (a: number, b: number) => [{ name: 'a', depth: a }, { name: 'b', depth: b }];
+  assert.deepEqual(sizeByDepth(0.2, legs(1, 0.2), 0.01), { qty: 0.2, limitedBy: null });
+  assert.deepEqual(sizeByDepth(0.2, legs(0.15, 0.07), 0.01), { qty: 0.07, limitedBy: 'b' });
+  assert.deepEqual(sizeByDepth(0.2, legs(0.078, 1), 0.01), { qty: 0.07, limitedBy: 'a' });
+  assert.deepEqual(sizeByDepth(0.2, legs(1, 0), 0.01), { qty: 0, limitedBy: 'b' });
 });
 
 test('K0: ближайший страйк, при равенстве — меньший', () => {
@@ -116,13 +159,11 @@ test('решение о пропуске', () => {
   assert.match(skipReason({ ...base, openPositions: 1, openOrders: 0 })!, /позиции/);
   assert.match(skipReason({ ...base, openPositions: 0, openOrders: 2 })!, /ордера/);
   assert.match(skipReason({ ...base, atmFound: false })!, /нет торгуемых/);
-  assert.match(skipReason({ ...base, qtyProblem: 'объём 0.005 меньше минимального 0.01' })!, /фильтр/);
   const full = {
     ...base,
     openPositions: 0,
     openOrders: 0,
     atmFound: true,
-    qtyProblem: null,
     atmCallHasBid: true,
     atmPutHasBid: true,
     callWingStrike: 66750,

@@ -98,6 +98,63 @@ export function checkQty(qty: number, minQty: number, maxQty: number, step: numb
   return null;
 }
 
+// ---------- размер позиции: депозит и глубина стакана ----------
+
+/** Лот, на который задаётся MARGIN_PER_LOT, BTC. */
+export const LOT_BTC = 0.01;
+
+/** Уровень стакана. Массивы уровней везде идут от лучшей цены к худшей, как их отдаёт биржа. */
+export interface BookLevel {
+  price: number;
+  size: number;
+}
+
+/** Сколько BTC обеспечивает сумма capital при марже marginPerLot на 0.01 BTC: целое число лотов, вниз. */
+export function qtyForCapital(capital: number, marginPerLot: number, step: number): number {
+  if (!(capital > 0) || !(marginPerLot > 0)) return 0;
+  return floorToStep(Math.floor(capital / marginPerLot + 1e-9) * LOT_BTC, step);
+}
+
+/** Уровни, которыми разрешено пользоваться: лучший и ещё levelsAway следующих за ним. */
+export function usableLevels(levels: readonly BookLevel[], levelsAway: number): BookLevel[] {
+  return levels.filter((l) => l.price > 0 && l.size > 0).slice(0, levelsAway + 1);
+}
+
+export function depthOf(levels: readonly BookLevel[]): number {
+  return Number(levels.reduce((a, l) => a + l.size, 0).toFixed(10));
+}
+
+/** Исполнение объёма qty по уровням от лучшего: сколько набирается и по какой средней цене. */
+export function walkBook(levels: readonly BookLevel[], qty: number): { filled: number; avgPrice: number } {
+  let left = qty;
+  let value = 0;
+  for (const l of levels) {
+    if (left <= EPS) break;
+    const take = Math.min(left, l.size);
+    value += take * l.price;
+    left -= take;
+  }
+  const filled = Number((qty - Math.max(0, left)).toFixed(10));
+  return { filled, avgPrice: filled > 0 ? value / filled : 0 };
+}
+
+/** Реальный размер: максимум, урезанный по самой тонкой ноге. limitedBy — её имя, null — хватило всем. */
+export function sizeByDepth(
+  maxQty: number,
+  legs: readonly { name: string; depth: number }[],
+  step: number,
+): { qty: number; limitedBy: string | null } {
+  let qty = maxQty;
+  let limitedBy: string | null = null;
+  for (const l of legs) {
+    if (l.depth < qty - EPS) {
+      qty = l.depth;
+      limitedBy = l.name;
+    }
+  }
+  return { qty: floorToStep(qty, step), limitedBy };
+}
+
 // ---------- выбор страйков ----------
 
 /** K0: страйк, ближайший к underlying. При равенстве расстояний — меньший страйк. */
@@ -155,7 +212,6 @@ export interface SkipInput {
   atmPutHasBid?: boolean;
   callWingStrike?: number | null;
   putWingStrike?: number | null;
-  qtyProblem?: string | null;
 }
 
 /**
@@ -175,7 +231,6 @@ export function skipReason(i: SkipInput): string | null {
     return `на счёте есть открытые опционные ордера по BTC (${i.openOrders})`;
   }
   if (i.atmFound === false) return 'нет торгуемых опционов нужной экспирации со страйком около денег';
-  if (i.qtyProblem) return `объём не проходит фильтр инструмента: ${i.qtyProblem}`;
   if (i.atmCallHasBid === false) return 'нет bid у продаваемого колла K0';
   if (i.atmPutHasBid === false) return 'нет bid у продаваемого пута K0';
   if (i.callWingStrike === null) return 'нет доступного колл-крыла (нет страйка или нет ask с объёмом)';

@@ -3,7 +3,7 @@
 
 import { createHmac } from 'node:crypto';
 import { errText, log, setLogClockOffset } from './log.ts';
-import type { OptType, Side } from './logic.ts';
+import type { BookLevel, OptType, Side } from './logic.ts';
 
 const RECV_WINDOW = '10000';
 const HTTP_TIMEOUT_MS = 10_000;
@@ -338,6 +338,17 @@ export class Bybit {
     const res = await this.get<{ list: any[] }>('/v5/market/tickers', { category: 'option', symbol }, false);
     const t = (res.list ?? []).find((x) => x.symbol === symbol);
     return t ? Bybit.ticker(t) : undefined;
+  }
+
+  /** Стакан опциона: по levels уровней с каждой стороны (биржа отдаёт не больше 25), от лучшей цены к худшей. */
+  async getOrderbook(symbol: string, levels: number): Promise<{ bids: BookLevel[]; asks: BookLevel[] }> {
+    const res = await this.get<{ b?: [string, string][]; a?: [string, string][] }>(
+      '/v5/market/orderbook',
+      { category: 'option', symbol, limit: levels },
+      false,
+    );
+    const side = (raw: [string, string][] | undefined) => (raw ?? []).map(([price, size]) => ({ price: n(price), size: n(size) }));
+    return { bids: side(res.b), asks: side(res.a) };
   }
 
   /** Цена поставки по символу; null, если биржа её ещё не опубликовала. */
