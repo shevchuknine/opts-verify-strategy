@@ -1,7 +1,7 @@
 import { Bot } from './bot.ts';
 import { Bybit } from './bybit.ts';
 import { loadConfig } from './config.ts';
-import { errText, log, setLogDebug, setLogTimestamps } from './log.ts';
+import { errText, log, setLogDebug } from './log.ts';
 import { StateStore } from './state.ts';
 
 async function main(): Promise<void> {
@@ -13,10 +13,9 @@ async function main(): Promise<void> {
     process.exit(1);
   }
   setLogDebug(cfg.logLevel === 'debug');
-  setLogTimestamps(cfg.logTimestamps);
 
   const api = new Bybit(cfg.baseUrl, cfg.apiKey, cfg.apiSecret);
-  const store = new StateStore(cfg.dryRunNow ? null : cfg.stateFile);
+  const store = new StateStore(cfg.stateFile);
   const stopper = new AbortController();
   const bot = new Bot(cfg, api, store, stopper.signal);
 
@@ -38,8 +37,7 @@ async function main(): Promise<void> {
   process.on('SIGTERM', () => onSignal('SIGTERM'));
 
   await bot.start();
-  if (cfg.dryRunNow) await bot.runOnceNow();
-  else await bot.runLoop();
+  await bot.runLoop();
   log.info('Остановлен');
 }
 

@@ -197,11 +197,15 @@ export function hasBid(q: Quote | undefined): boolean {
 
 // ---------- решение о пропуске ----------
 
+/** Допуск на задержку штатного входа: будильник, синхронизация часов, повторы чтения. */
+export const ENTRY_GRACE_MS = 60_000;
+
 export interface SkipInput {
   nowMs: number;
-  expiryMs: number;
-  minMinutesToExpiry: number;
-  alreadyHandledToday: boolean;
+  /** Время входа этого дня. */
+  entryMs: number;
+  /** Когда запущен процесс бота. */
+  startedMs: number;
   /** Число открытых опционных позиций по BTC; undefined — ещё не проверяли. */
   openPositions?: number;
   /** Число открытых опционных ордеров по BTC. */
@@ -219,10 +223,12 @@ export interface SkipInput {
  * не проверяются — так функцию можно вызывать по мере получения данных.
  */
 export function skipReason(i: SkipInput): string | null {
-  if (i.alreadyHandledToday) return 'сегодня вход уже был (или день уже пропущен)';
-  const minutesLeft = (i.expiryMs - i.nowMs) / 60_000;
-  if (minutesLeft < i.minMinutesToExpiry) {
-    return `до экспирации ${minutesLeft.toFixed(1)} мин, меньше минимума ${i.minMinutesToExpiry}`;
+  const hhmm = (ms: number) => new Date(ms).toISOString().slice(11, 16);
+  if (i.startedMs >= i.entryMs) {
+    return `бот запущен в ${hhmm(i.startedMs)} UTC, после времени входа ${hhmm(i.entryMs)} UTC`;
+  }
+  if (i.nowMs > i.entryMs + ENTRY_GRACE_MS) {
+    return `время входа ${hhmm(i.entryMs)} UTC пропущено (сейчас ${hhmm(i.nowMs)} UTC): биржа была недоступна или бот не успел`;
   }
   if (i.openPositions !== undefined && i.openPositions > 0) {
     return `на счёте уже есть открытые опционные позиции по BTC (${i.openPositions})`;

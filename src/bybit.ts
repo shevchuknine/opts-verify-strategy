@@ -2,7 +2,7 @@
 // Правило: GET повторяются с нарастающей паузой; POST /v5/order/create отправляется ровно один раз.
 
 import { createHmac } from 'node:crypto';
-import { errText, log, setLogClockOffset } from './log.ts';
+import { errText, log } from './log.ts';
 import type { BookLevel, OptType, Side } from './logic.ts';
 
 const RECV_WINDOW = '10000';
@@ -191,7 +191,6 @@ export class Bybit {
     const t1 = Date.now();
     const server = Number(BigInt(res.timeNano) / 1_000_000n);
     this.offsetMs = Math.round(server - (t0 + t1) / 2);
-    setLogClockOffset(this.offsetMs);
     return this.offsetMs;
   }
 

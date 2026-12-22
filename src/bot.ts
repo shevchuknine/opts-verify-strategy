@@ -41,6 +41,8 @@ import { newDayRecord, type DayRecord, type OrderReport, type StateStore } from 
 const EPS = 1e-9;
 const SETTLE_DELAY_MS = 60_000; // начинаем опрашивать расчёт через минуту после 08:00
 const SETTLE_RETRY_MS = 60_000;
+const SELL_RETRIES = 5; // повторов продажи K0 после первой попытки
+const SELL_RETRY_PAUSE_MS = 10_000;
 const CLOSE_RETRY_MS = 60_000; // пауза между попытками закрыть крылья несостоявшейся сделки
 const DELIVERY_RECORD_GRACE_MS = 30 * 60_000; // сколько ждать записей о поставке, прежде чем считать без них
 const MAX_SLEEP_CHUNK_MS = 30 * 60_000;
@@ -71,11 +73,8 @@ function orderLine(r: OrderReport): string {
   parts.push(`fee ${r2(r.fee)}${r.feeCurrency ? ' ' + r.feeCurrency : ''}`);
   if (r.ackMs !== null) parts.push(`ack ${r.ackMs} мс`);
   if (r.fillMs !== null) parts.push(`fill ${r.fillMs} мс`);
-  if (r.simulated) parts.push('(sim)');
-  else {
-    parts.push(r.orderLinkId);
-    if (r.note) parts.push(r.note);
-  }
+  parts.push(r.orderLinkId);
+  if (r.note) parts.push(r.note);
   return parts.join(', ');
 }
 
@@ -99,9 +98,9 @@ function quoteOf(t: Ticker | undefined) {
 }
 
 export class Bot {
-  /** Позиции, «открытые» в DRY_RUN (qty со знаком) — чтобы проверка покрытия работала так же, как в бою. */
-  private simPos = new Map<string, number>();
   private entryInProgress = false;
+  /** Когда запущен процесс, по часам биржи: запуск после времени входа означает пропуск дня. */
+  private startedMs = 0;
   /** Ключи сообщений, уже выведенных в INFO (повторы ожиданий раз в минуту уходят в DEBUG). */
   private said = new Set<string>();
   /** Последняя выведенная ошибка по ключу: повтор той же ошибки — не чаще ERROR_REPEAT_LOG_MS. */
@@ -146,11 +145,26 @@ export class Bot {
 
   // ====================== старт ======================
 
+  /** Проверка API и сверка позиций. Ошибка (после повторов чтения внутри клиента) завершает процесс с кодом 1. */
   async start(): Promise<void> {
-    const offset = await this.api.syncTime();
-    log.info(this.cfg.dryRun ? 'СТАРТ. Режим: DRY_RUN — ордера НЕ отправляются' : 'СТАРТ. Режим: БОЕВОЙ — ордера отправляются на реальный счёт');
-    log.info('Параметры', publicParams(this.cfg));    log.info('Часы', { localMinusExchangeMs: -offset });
-    const w = await this.api.getWallet();
+    const t0 = Date.now();
+    log.info('СТАРТ. Ордера отправляются на реальный счёт');
+    log.info('Параметры', publicParams(this.cfg));
+    try {
+      await this.healthcheck();
+    } catch (e) {
+      throw new Error(`проверка API при старте не прошла: ${errText(e)}`);
+    }
+    this.startedMs = this.api.now() - (Date.now() - t0);
+    await this.reconcile();
+  }
+
+  /** Читает всё, что понадобится для входа: часы, счёт (ключ и подпись), опционы, котировки, стакан. Ошибка — исключение. */
+  private async healthcheck(): Promise<void> {
+    const { api } = this;
+    const offset = await api.syncTime();
+    log.info('Часы', { localMinusExchangeMs: -offset });
+    const w = await api.getWallet();
     log.info('Баланс счёта (UNIFIED), $', {
       totalEquity: r2(w.totalEquity),
       totalWalletBalance: r2(w.totalWalletBalance),
@@ -161,12 +175,24 @@ export class Bot {
     });
     const s = this.store.state;
     log.info('Состояние', {
-      file: this.cfg.dryRunNow ? '(в памяти)' : this.cfg.stateFile,
+      file: this.cfg.stateFile,
       daysRecorded: Object.keys(s.days).length,
       daysSettled: s.daysSettled,
       cumulativePnl: r2(s.cumulativePnl),
     });
-    await this.reconcile();
+
+    const live = (await api.getBtcOptionInstruments()).filter((i) => i.status === 'Trading' && i.deliveryTime > api.now());
+    if (!live.length) throw new Error('биржа не вернула торгуемых опционов BTC');
+    const expiryMs = Math.min(...live.map((i) => i.deliveryTime));
+    const calls = live.filter((i) => i.deliveryTime === expiryMs && i.type === 'Call');
+    const underlying = [...(await api.getTickers(live.find((i) => i.deliveryTime === expiryMs)!.expCode)).values()].find((t) => t.underlyingPrice > 0)?.underlyingPrice ?? 0;
+    const k0 = selectAtmStrike(calls.map((i) => i.strike), underlying);
+    const atm = calls.find((i) => i.strike === k0);
+    if (!atm) throw new Error('биржа не вернула котировок опционов BTC');
+    // Пустой стакан — не ошибка API (например, за минуты до экспирации), поэтому только в лог.
+    const book = await api.getOrderbook(atm.symbol, this.cfg.bookLevelsAway + 1);
+    const side = (l: BookLevel[]) => l.map((x) => `${x.price} x${x.size}`).join(', ') || 'пусто';
+    log.info(`Проверка API пройдена: стакан ${atm.symbol} bid ${side(book.bids)}; ask ${side(book.asks)}`);
   }
 
   /** Сверка файла состояния с фактическими позициями на бирже. */
@@ -187,7 +213,7 @@ export class Bot {
     const actual = new Map(positions.map((p) => [p.symbol, p.side === 'Sell' ? -p.size : p.size]));
     const expected = new Map<string, number>();
     for (const rec of Object.values(this.store.state.days)) {
-      if (rec.phase !== 'open' || rec.dryRun || rec.expiryMs <= now) continue;
+      if (rec.phase !== 'open' || rec.expiryMs <= now) continue;
       for (const l of legsFromFills(rec.orders)) expected.set(l.symbol, (expected.get(l.symbol) ?? 0) + l.qty);
     }
     const diffs: string[] = [];
@@ -266,7 +292,7 @@ export class Bot {
     const entryAt = entryMsForDay(today, this.cfg.entryMinutes);
     if (!days[today] && now >= entryAt) {
       if (this.stop.aborted) return { at: now, why: 'остановка' };
-      await this.runEntry(today, expiryMsForDay(today), true);
+      await this.runEntry(today, expiryMsForDay(today));
       return { at: this.api.now(), why: 'после попытки входа' };
     }
     if (!days[today]) wakes.push({ at: entryAt, why: `вход ${today} в ${this.cfg.entryTimeUtc} UTC` });
@@ -277,36 +303,12 @@ export class Bot {
     return wakes.reduce((a, b) => (b.at < a.at ? b : a));
   }
 
-  /** Разовый проход входа прямо сейчас (только DRY_RUN): ближайшая экспирация, состояние в памяти. */
-  async runOnceNow(): Promise<void> {
-    const now = this.api.now();
-    const all = await this.api.getBtcOptionInstruments();
-    const future = all.filter((i) => i.status === 'Trading' && i.deliveryTime > now).map((i) => i.deliveryTime);
-    if (!future.length) throw new Error('Нет торгуемых опционов BTC');
-    const expiryMs = Math.min(...future);
-    log.warn('DRY_RUN_NOW: разовый проход входа вне расписания, по ближайшей экспирации', { expiry: iso(expiryMs) });
-    await this.runEntry(utcDay(expiryMs), expiryMs, false);
-    const rec = this.store.state.days[utcDay(expiryMs)];
-    if (rec?.phase === 'open') {
-      if (!legsFromFills(rec.orders).length) {
-        await this.settle(rec); // крылья закрыты — позиции нет, итог считается сразу
-        return;
-      }
-      log.info(
-        rec.closeWings
-          ? 'DRY_RUN_NOW: проход завершён; в обычном режиме бот повторял бы закрытие крыльев раз в минуту до экспирации'
-          : 'DRY_RUN_NOW: проход входа завершён; расчёт в этом режиме не выполняется',
-      );
-      this.emitSummary(rec);
-    }
-  }
-
   // ====================== вход ======================
 
-  private async runEntry(day: string, expiryMs: number, scheduled: boolean): Promise<void> {
+  private async runEntry(day: string, expiryMs: number): Promise<void> {
     this.entryInProgress = true;
     try {
-      await this.doEntry(day, expiryMs, scheduled);
+      await this.doEntry(day, expiryMs);
     } finally {
       this.entryInProgress = false;
     }
@@ -327,11 +329,11 @@ export class Bot {
     log.error(`${rec.day}: ${msg}`);
   }
 
-  private async doEntry(day: string, expiryMs: number, scheduled: boolean): Promise<void> {
+  private async doEntry(day: string, expiryMs: number): Promise<void> {
     const { cfg, api } = this;
-    const rec = newDayRecord(day, cfg.dryRun, expiryMs);
-    const time = { expiryMs, minMinutesToExpiry: cfg.minMinutesToExpiry, alreadyHandledToday: false };
-    log.info(`ВХОД ${day}: начало проверки`, { expiry: iso(expiryMs), scheduled });
+    const rec = newDayRecord(day, expiryMs);
+    const time = { entryMs: entryMsForDay(day, cfg.entryMinutes), startedMs: this.startedMs };
+    log.info(`ВХОД ${day}: начало проверки`, { expiry: iso(expiryMs) });
 
     // До первой записи rec в состояние любые исключения (ошибки чтения) уходят в цикл,
     // и проверка повторится — ордеров к этому моменту ещё нет.
@@ -434,9 +436,10 @@ export class Bot {
     ]);
     if (size.problem !== null) return this.skip(rec, size.problem);
     const qty = size.qty;
+    reason = skipReason({ ...time, nowMs: api.now() }); // чтения выше могли затянуться на повторах
+    if (reason) return this.skip(rec, reason);
 
     // С этого места день считается использованным: запись в файл ДО первого ордера.
-    if (scheduled && this.store.state.days[day]) return; // на случай гонки — второй раз не входим
     this.store.state.days[day] = rec;
     this.store.save();
 
@@ -556,7 +559,7 @@ export class Bot {
   }
 
   private unresolved(rec: DayRecord): boolean {
-    return rec.orders.some((o) => !o.simulated && !isTerminal(o.status) && o.status !== 'NotPlaced');
+    return rec.orders.some((o) => !isTerminal(o.status) && o.status !== 'NotPlaced');
   }
 
   /**
@@ -566,7 +569,7 @@ export class Bot {
    * проданной опционной позиции и ни одного активного ордера по BTC.
    */
   private async tryCloseWings(rec: DayRecord): Promise<boolean> {
-    const { cfg, api } = this;
+    const { api } = this;
     const done = (why?: string) => {
       rec.closeWings = false;
       if (why) rec.notes.push(why);
@@ -582,16 +585,13 @@ export class Bot {
     if (!legs.length) return done('купленные крылья закрыты по рынку');
     if (!shouldCloseWings(legs)) return done('закрытие крыльев отменено: в позиции есть проданная нога, крылья её покрывают');
 
-    let longs = new Map(legs.map((l) => [l.symbol, l.qty]));
-    if (!cfg.dryRun) {
-      const positions = await api.getBtcOptionPositions();
-      const openOrders = await api.getBtcOptionOpenOrders();
-      if (positions.some((p) => p.side === 'Sell') || openOrders.length) {
-        this.fail(rec, 'закрытие крыльев отменено: на счёте есть проданные опционы или активные ордера по BTC — проверьте счёт вручную');
-        return done();
-      }
-      longs = new Map(positions.filter((p) => p.side === 'Buy').map((p) => [p.symbol, p.size]));
+    const positions = await api.getBtcOptionPositions();
+    const openOrders = await api.getBtcOptionOpenOrders();
+    if (positions.some((p) => p.side === 'Sell') || openOrders.length) {
+      this.fail(rec, 'закрытие крыльев отменено: на счёте есть проданные опционы или активные ордера по BTC — проверьте счёт вручную');
+      return done();
     }
+    const longs = new Map(positions.filter((p) => p.side === 'Buy').map((p) => [p.symbol, p.size]));
 
     for (const leg of legs) {
       const qty = Math.min(leg.qty, longs.get(leg.symbol) ?? 0);
@@ -663,21 +663,20 @@ export class Bot {
     return filled;
   }
 
-  /** Продажа K0 с обеих сторон: первая попытка и до sellRetries повторов с паузой, каждый раз по свежему стакану. */
+  /** Продажа K0 с обеих сторон: первая попытка и до SELL_RETRIES повторов с паузой, каждый раз по свежему стакану. */
   private async sellAtm(
     rec: DayRecord,
     sides: { type: OptType; atm: Instrument; wing: Instrument }[],
     target: number,
     qtyStep: number,
   ): Promise<boolean> {
-    const { cfg } = this;
     const sold = new Map<OptType, number>(sides.map((s) => [s.type, 0]));
     const pending = () => sides.filter((s) => sold.get(s.type)! < target - EPS);
     let n = 0;
-    for (let attempt = 0; attempt <= cfg.sellRetries && pending().length; attempt++) {
+    for (let attempt = 0; attempt <= SELL_RETRIES && pending().length; attempt++) {
       if (attempt > 0) {
-        log.info(`Продажа: повтор ${attempt} из ${cfg.sellRetries} через ${cfg.sellRetryPauseSec} с`);
-        await new Promise((r) => setTimeout(r, cfg.sellRetryPauseSec * 1000));
+        log.info(`Продажа: повтор ${attempt} из ${SELL_RETRIES} через ${SELL_RETRY_PAUSE_MS / 1000} с`);
+        await this.pause(SELL_RETRY_PAUSE_MS);
       }
       for (const s of pending()) {
         const already = sold.get(s.type)!;
@@ -716,12 +715,6 @@ export class Bot {
   }
 
   private async coverage(wingSymbol: string, atmSymbol: string, target: number): Promise<{ wingLong: number; atmShort: number }> {
-    if (this.cfg.dryRun) {
-      return {
-        wingLong: Math.max(0, this.simPos.get(wingSymbol) ?? 0),
-        atmShort: Math.max(0, -(this.simPos.get(atmSymbol) ?? 0)),
-      };
-    }
     let wingLong = 0;
     let atmShort = 0;
     // Позиция по только что купленному крылу может появиться с задержкой — до 5 попыток.
@@ -731,7 +724,7 @@ export class Bot {
       wingLong = find(wingSymbol, 'Buy');
       atmShort = find(atmSymbol, 'Sell');
       if (wingLong >= target - EPS) break;
-      await new Promise((r) => setTimeout(r, 1000));
+      await this.pause(1000);
     }
     return { wingLong, atmShort };
   }
@@ -753,7 +746,7 @@ export class Bot {
       orderType: 'Limit',
       priceStr,
       refPrice: Number(priceStr),
-      levels,
+      bestPrice: levels[0]!.price,
       qtyStr: fmtStep(qty, inst.qtyStep),
     });
   }
@@ -773,13 +766,13 @@ export class Bot {
       orderType: 'Limit' | 'Market';
       priceStr?: string;
       refPrice: number;
-      /** Увиденные уровни стакана в пределах лимитной цены (нет у рыночного ордера). */
-      levels?: BookLevel[];
+      /** Лучшая цена увиденного стакана (нет у рыночного ордера). */
+      bestPrice?: number;
       qtyStr: string;
       reduceOnly?: boolean;
     },
   ): Promise<OrderReport> {
-    const { cfg, api } = this;
+    const { api } = this;
     const { tag, side, qtyStr } = o;
     const inst = o;
     const orderLinkId = `ifly-${rec.day.replaceAll('-', '')}-${tag}-${randomBytes(4).toString('hex')}`;
@@ -792,7 +785,7 @@ export class Bot {
       side,
       orderType: o.orderType,
       limitPrice: o.refPrice,
-      ...(o.levels ? { bestPrice: o.levels[0]!.price } : {}),
+      ...(o.bestPrice !== undefined ? { bestPrice: o.bestPrice } : {}),
       qty: Number(qtyStr),
       orderLinkId,
       orderId: null,
@@ -804,7 +797,6 @@ export class Bot {
       sentAt: iso(sentMs),
       ackMs: null,
       fillMs: null,
-      simulated: cfg.dryRun,
       note: null,
     };
     const request: OrderRequest = {
@@ -818,23 +810,6 @@ export class Bot {
       orderLinkId,
       ...(o.reduceOnly ? { reduceOnly: true } : {}),
     };
-
-    if (cfg.dryRun) {
-      const sim = o.levels ? walkBook(o.levels, rep.qty) : { filled: rep.qty, avgPrice: rep.limitPrice };
-      rep.status = sim.filled >= rep.qty - EPS ? 'Filled' : 'Cancelled';
-      rep.filledQty = sim.filled;
-      rep.avgPrice = sim.avgPrice;
-      rep.note =
-        o.orderType === 'Market'
-          ? 'DRY_RUN: ордер не отправлен; условно считаем исполненным по увиденному bid, комиссия неизвестна (0)'
-          : 'DRY_RUN: ордер не отправлен; условно считаем исполненным по увиденному стакану, комиссия неизвестна (0)';
-      this.simPos.set(inst.symbol, Number(((this.simPos.get(inst.symbol) ?? 0) + (side === 'Buy' ? rep.filledQty : -rep.filledQty)).toFixed(10)));
-      rec.orders.push(rep);
-      this.store.save();
-      log.debug('DRY_RUN: отправил бы ордер POST /v5/order/create', request);
-      this.logOrder(rep);
-      return rep;
-    }
 
     // Запись ДО отправки: после сбоя процесса по orderLinkId можно выяснить судьбу ордера.
     rec.orders.push(rep);
@@ -885,7 +860,7 @@ export class Bot {
       last = (await this.api.findOrder(orderLinkId)) ?? last;
       if (last && isTerminal(last.orderStatus)) return last;
       if (Date.now() >= deadline) return last;
-      await new Promise((r) => setTimeout(r, 400));
+      await this.pause(400);
     }
   }
 
@@ -910,7 +885,7 @@ export class Bot {
         rep.fillMs = Math.max(...execs.map((x) => x.execTime)) - Date.parse(rep.sentAt);
         return;
       }
-      await new Promise((r) => setTimeout(r, 500));
+      await this.pause(500);
     }
     rep.note = [rep.note, 'сделки по ордеру не получены, цена и комиссия взяты из ордера'].filter(Boolean).join('; ');
   }
@@ -918,7 +893,7 @@ export class Bot {
   /** Уточняет ордера, исход которых не был подтверждён (после сбоя или остановки входа). */
   private async resolvePending(rec: DayRecord): Promise<void> {
     for (const rep of rec.orders) {
-      if (rep.simulated || isTerminal(rep.status) || rep.status === 'NotPlaced') continue;
+      if (isTerminal(rep.status) || rep.status === 'NotPlaced') continue;
       const info = await this.api.findOrder(rep.orderLinkId);
       if (info) {
         await this.applyOrderInfo(rep, info);
@@ -936,16 +911,16 @@ export class Bot {
   // ====================== итог входа ======================
 
   private async reportEntry(rec: DayRecord, marginBefore: ReturnType<typeof marginOf>, complete: boolean): Promise<void> {
-    const { cfg, api } = this;
+    const { api } = this;
     const p = premiums(rec.orders);
     const legs = legsFromFills(rec.orders);
     const ml = maxLoss(legs, p.netCredit - p.fees);
     let marginAfter: ReturnType<typeof marginOf> | null = null;
     let positions: Position[] = [];
     if (legs.length) {
-      if (!cfg.dryRun) await new Promise((r) => setTimeout(r, 2000)); // даём бирже пересчитать маржу
+      await this.pause(2000); // даём бирже пересчитать маржу
       marginAfter = marginOf(await api.getWallet());
-      positions = cfg.dryRun ? [] : await api.getBtcOptionPositions();
+      positions = await api.getBtcOptionPositions();
     }
     rec.entry = {
       complete,
@@ -958,7 +933,6 @@ export class Bot {
       marginBefore,
       marginAfter,
       positionMargin: positions.map((x) => ({ symbol: x.symbol, side: x.side, size: x.size, positionIM: x.positionIM, positionMM: x.positionMM })),
-      note: cfg.dryRun ? 'DRY_RUN: ордера не отправлялись, маржа «после» равна марже «до», комиссии не учтены' : null,
     };
     this.store.save();
     const verdict = complete
@@ -974,7 +948,7 @@ export class Bot {
     );
     log.debug('ИТОГ ВХОДА (полностью)', rec.entry);
     if (!Number.isFinite(ml)) this.fail(rec, 'КРИТИЧНО: по записям бота есть непокрытый проданный колл — проверьте счёт вручную');
-    if (!cfg.dryRun && legs.length) {
+    if (legs.length) {
       const actual = new Map(positions.map((x) => [x.symbol, x.side === 'Sell' ? -x.size : x.size]));
       const diffs = legs.filter((l) => Math.abs((actual.get(l.symbol) ?? 0) - l.qty) > EPS).map((l) => `${l.symbol}: ожидалось ${l.qty}, на бирже ${actual.get(l.symbol) ?? 0}`);
       if (diffs.length || actual.size !== legs.length) this.fail(rec, `позиции на бирже отличаются от записей бота: ${diffs.join('; ') || 'лишние позиции'}`);
@@ -1007,10 +981,10 @@ export class Bot {
       return false;
     }
 
-    // Фактические записи биржи о поставке (в DRY_RUN позиций не было — записей нет).
+    // Фактические записи биржи о поставке.
     let records: Awaited<ReturnType<Bybit['getDeliveryRecords']>> = [];
     let deliveryFee = 0;
-    if (!rec.dryRun && !closedEarly) {
+    if (!closedEarly) {
       const all = await api.getDeliveryRecords(rec.expiryMs - 3_600_000);
       records = all.filter((r) => legs.some((l) => l.symbol === r.symbol));
       const missing = legs.filter((l) => !records.some((r) => r.symbol === l.symbol));
@@ -1033,24 +1007,22 @@ export class Bot {
 
     // Сверка с журналом операций счёта: фактическое изменение баланса по нашим символам.
     let exchange: Record<string, unknown> | null = null;
-    if (!rec.dryRun) {
-      try {
-        const from = Date.parse(rec.orders[0]!.sentAt) - 60_000;
-        const tx = (await api.getOptionTxLog(from, Math.min(api.now(), from + 7 * 86_400_000 - 1))).filter((t) => traded.has(t.symbol));
-        const sum = (type: string, f: (t: (typeof tx)[number]) => number) => r2(tx.filter((t) => t.type === type).reduce((a, t) => a + f(t), 0));
-        const cashChange = r2(tx.reduce((a, t) => a + t.change, 0));
-        exchange = {
-          entries: tx.length,
-          tradeCashFlow: sum('TRADE', (t) => t.cashFlow),
-          tradeFees: sum('TRADE', (t) => t.fee),
-          deliveryCashFlow: sum('DELIVERY', (t) => t.cashFlow),
-          deliveryFees: sum('DELIVERY', (t) => t.fee),
-          cashChange,
-          diffVsComputedPnl: r2(cashChange - res.pnl),
-        };
-      } catch (e) {
-        this.fail(rec, `журнал операций для сверки получить не удалось: ${errText(e)}`);
-      }
+    try {
+      const from = Date.parse(rec.orders[0]!.sentAt) - 60_000;
+      const tx = (await api.getOptionTxLog(from, Math.min(api.now(), from + 7 * 86_400_000 - 1))).filter((t) => traded.has(t.symbol));
+      const sum = (type: string, f: (t: (typeof tx)[number]) => number) => r2(tx.filter((t) => t.type === type).reduce((a, t) => a + f(t), 0));
+      const cashChange = r2(tx.reduce((a, t) => a + t.change, 0));
+      exchange = {
+        entries: tx.length,
+        tradeCashFlow: sum('TRADE', (t) => t.cashFlow),
+        tradeFees: sum('TRADE', (t) => t.fee),
+        deliveryCashFlow: sum('DELIVERY', (t) => t.cashFlow),
+        deliveryFees: sum('DELIVERY', (t) => t.fee),
+        cashChange,
+        diffVsComputedPnl: r2(cashChange - res.pnl),
+      };
+    } catch (e) {
+      this.fail(rec, `журнал операций для сверки получить не удалось: ${errText(e)}`);
     }
 
     rec.settlement = {
@@ -1059,18 +1031,12 @@ export class Bot {
       deliveryTime: dp ? iso(dp.time) : null,
       payouts: res.payouts.map((x) => ({ symbol: x.symbol, qty: x.qty, payout: r2(x.payout) })),
       payoutTotal: r2(res.payoutTotal),
-      deliveryFee: rec.dryRun ? null : r2(deliveryFee),
+      deliveryFee: r2(deliveryFee),
       deliveryRecords: records.map((r) => ({ symbol: r.symbol, side: r.side, position: r.position, deliveryPrice: r.deliveryPrice, fee: r.fee, deliveryRpl: r.deliveryRpl })),
       exchangeTxLog: exchange,
       netCredit: r2(res.netCredit),
       tradeFees: r2(res.tradeFees),
-      note:
-        [
-          closedEarly ? 'сделка не состоялась: купленные крылья закрыты по рынку до экспирации, поставки нет' : null,
-          rec.dryRun ? 'DRY_RUN: теоретический итог по условным ценам, без комиссий' : null,
-        ]
-          .filter(Boolean)
-          .join('; ') || null,
+      note: closedEarly ? 'сделка не состоялась: купленные крылья закрыты по рынку до экспирации, поставки нет' : null,
     };
     rec.dayPnl = r2(res.pnl);
     rec.phase = 'settled';
@@ -1084,7 +1050,7 @@ export class Bot {
       : [
           `поставка ${dp!.price}`,
           `выплаты ${r2(res.payoutTotal)} $`,
-          `комиссия за поставку ${rec.dryRun ? 'н/д (DRY_RUN)' : r2(deliveryFee) + ' $'}`,
+          `комиссия за поставку ${r2(deliveryFee)} $`,
         ];
     parts.push(`кредит ${r2(res.netCredit)} $`, `комиссии ${r2(res.tradeFees)} $`);
     if (exchange) parts.push(`расхождение с журналом биржи ${exchange.diffVsComputedPnl} $`);
@@ -1101,7 +1067,6 @@ export class Bot {
   private emitSummary(rec: DayRecord): void {
     log.info('DAY_SUMMARY', {
       day: rec.day,
-      dryRun: rec.dryRun,
       status: rec.phase,
       skipReason: rec.skipReason,
       snapshot: rec.snapshot,
@@ -1117,6 +1082,11 @@ export class Bot {
   }
 
   // ====================== ожидание ======================
+
+  /** Короткая пауза внутри входа: остановка её не прерывает, начатый вход доводится до конца. */
+  private pause(ms: number): Promise<void> {
+    return new Promise((r) => setTimeout(r, ms));
+  }
 
   private sleep(ms: number): Promise<void> {
     return new Promise((resolve) => {
