@@ -21,8 +21,6 @@ export interface Config {
   sellRetryPauseSec: number;
   stateFile: string;
   logLevel: 'info' | 'debug';
-  /** Отметка времени в начале каждой строки лога (на Railway не нужна — время ставит платформа). */
-  logTimestamps: boolean;
 }
 
 function bool(name: string, raw: string | undefined, required: boolean, def = false): boolean {
@@ -104,7 +102,6 @@ export function loadConfig(envFile = '.env'): Config {
     sellRetryPauseSec: num('SELL_RETRY_PAUSE_SEC', e.SELL_RETRY_PAUSE_SEC, 10, { min: 1 }),
     stateFile: (e.STATE_FILE ?? '').trim() || (dryRun ? 'state.dry-run.json' : 'state.json'),
     logLevel,
-    logTimestamps: bool('LOG_TIMESTAMPS', e.LOG_TIMESTAMPS, false, false),
   };
 }
 

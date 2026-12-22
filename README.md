@@ -74,7 +74,6 @@ npm test
 | `STATE_FILE` | `state.json` / `state.dry-run.json` | Файл состояния (у DRY_RUN свой, чтобы не блокировать боевой день) |
 | `DRY_RUN_NOW` | `false` | Только с `DRY_RUN=true`: один проход входа сейчас по ближайшей экспирации и выход |
 | `LOG_LEVEL` | `info` | `debug` — дополнительно полные JSON ордеров, запросов, снимка рынка, расчёта и повторы ожиданий |
-| `LOG_TIMESTAMPS` | `false` | `true` — отметка времени UTC в начале каждой строки лога. На Railway не нужна: время ставит платформа |
 
 `.env` и файлы состояния внесены в `.gitignore`. Ключи нигде не выводятся в лог.
 
@@ -120,7 +119,7 @@ DRY_RUN_NOW=true npm start
 3. `npm run build`, затем `npm start` — и оставьте процесс работать. Остановка — Ctrl+C (SIGINT) или SIGTERM: если идёт вход, бот
    его завершит и остановится; позиции остаются на бирже до расчёта, после перезапуска бот их рассчитает.
 
-Лог только в консоль, без отметок времени (их ставит Railway; локально включите `LOG_TIMESTAMPS=true`). Чтобы сохранить: `LOG_TIMESTAMPS=true npm start | tee -a bot.log` (в PowerShell — `npm start | Tee-Object -Append bot.log`).
+Лог только в консоль, без отметок времени (их ставит Railway). Чтобы сохранить: `npm start | tee -a bot.log` (в PowerShell — `npm start | Tee-Object -Append bot.log`).
 Итог каждого дня — одна строка с меткой `DAY_SUMMARY` и JSON со всеми полями.
 
 По ходу дня в лог идут короткие строки: снимок рынка, по строке на ордер, итог входа, итог дня.

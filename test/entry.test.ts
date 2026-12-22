@@ -93,7 +93,7 @@ class FakeExchange {
 const baseCfg: Config = {
   apiKey: 'k', apiSecret: 's', dryRun: false, dryRunNow: false, baseUrl: '', entryTimeUtc: '05:45', entryMinutes: 345,
   wingDistance: 1500, tradingDeposit: 500, marginPerLot: 25, bookLevelsAway: 0, minMinutesToExpiry: 75,
-  sellRetries: 2, sellRetryPauseSec: 0.001, stateFile: '', logLevel: 'info', logTimestamps: false,
+  sellRetries: 2, sellRetryPauseSec: 0.001, stateFile: '', logLevel: 'info',
 };
 
 async function enter(ex: FakeExchange, cfg: Partial<Config> = {}): Promise<DayRecord> {
