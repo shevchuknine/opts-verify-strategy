@@ -314,6 +314,56 @@ test('старт: API недоступен — ошибка, которая за
   }
 });
 
+test('сбой любого запроса к бирже во время входа: процесс жив, проданное покрыто, день закрыт для новых входов', async () => {
+  const methods = [
+    'getBtcOptionPositions', 'getBtcOptionOpenOrders', 'getBtcOptionInstruments', 'getTickers', 'getTicker',
+    'getWallet', 'getOrderbook', 'createOrder', 'findOrder', 'getExecutions',
+  ] as const;
+  const seen = new Set<string>();
+  // k — номер запроса, начиная с которого биржа «падает»: на один запрос или насовсем.
+  for (const forever of [false, true]) {
+    for (let k = 0; ; k++) {
+      const ex = new FakeExchange(deepBooks());
+      const store = newStore();
+      const { inner } = makeBot(ex, store);
+      let calls = 0;
+      let fired = false;
+      for (const m of methods) {
+        const orig = ex[m].bind(ex) as (...a: unknown[]) => Promise<unknown>;
+        (ex as unknown as Record<string, unknown>)[m] = async (...a: unknown[]) => {
+          const n = calls++;
+          if (n === k || (forever && n > k)) {
+            fired = true;
+            seen.add(m);
+            // Ордер исполнился, но ответ потерян — худший случай для отправки.
+            if (m === 'createOrder') {
+              await orig(...a);
+              return { ok: false, definite: false, error: 'таймаут' };
+            }
+            throw new Error('обрыв связи');
+          }
+          return orig(...a);
+        };
+      }
+      const realNow = Date.now;
+      let skew = 0;
+      Date.now = () => realNow() + (skew += 5_000); // ожидание исхода ордера не тянем в реальном времени
+      let threw = false;
+      try {
+        await inner.tick().catch(() => (threw = true)); // такие ошибки ловит основной цикл
+      } finally {
+        Date.now = realNow;
+      }
+      const p = (s: string) => ex.positions.get(s) ?? 0;
+      assert.ok(p(CW) + p(AC) >= -1e-9 && p(PW) + p(AP) >= -1e-9, `непокрытая продажа, сбой на запросе ${k}`);
+      if (threw) assert.equal(ex.sent.length, 0, `исключение из входа после отправки ордера, запрос ${k}`);
+      else assert.ok(['open', 'skipped'].includes(store.state.days[DAY]!.phase), `день завис, запрос ${k}`);
+      if (!fired) break;
+    }
+  }
+  assert.ok(seen.has('createOrder') && seen.has('findOrder') && seen.has('getExecutions'));
+});
+
 test('рестарт после 05:45 с открытой сделкой: новых ордеров нет, сделка ждёт расчёта', async () => {
   const ex = new FakeExchange(deepBooks());
   const store = newStore();
