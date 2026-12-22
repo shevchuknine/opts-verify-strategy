@@ -2,7 +2,7 @@
   "name": "opts-verify-strategy",
   "version": "1.0.0",
   "private": true,
-  "description": "Bybit BTC daily iron fly verification bot (minimum lot)",
+  "description": "Bybit BTC daily iron fly verification bot",
   "type": "module",
   "engines": {
     "node": ">=22"

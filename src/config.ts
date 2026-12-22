@@ -10,12 +10,10 @@ export interface Config {
   entryTimeUtc: string;
   entryMinutes: number;
   wingDistance: number;
-  /** Максимальный объём ноги, BTC, когда размер по депозиту не задан (tradingDeposit === null). */
-  qty: number;
-  /** Торговый депозит, $; null — максимум берётся из ORDER_QTY. */
-  tradingDeposit: number | null;
-  /** Маржа, $, которую выделяем на каждые 0.01 BTC позиции. Задана тогда и только тогда, когда задан депозит. */
-  marginPerLot: number | null;
+  /** Торговый депозит, $: из него считается максимальный размер позиции. */
+  tradingDeposit: number;
+  /** Маржа, $, которую выделяем на каждые 0.01 BTC позиции. */
+  marginPerLot: number;
   /** На сколько уровней можно уйти от лучшей цены стакана: 0 — только лучший уровень. */
   bookLevelsAway: number;
   minMinutesToExpiry: number;
@@ -50,8 +48,9 @@ function num(name: string, raw: string | undefined, def: number, opts: { min: nu
 /** Биржа отдаёт по опционам не больше 25 уровней: лучший + 24. */
 const MAX_LEVELS_AWAY = 24;
 
-function optNum(name: string, raw: string | undefined, min: number): number | null {
-  return raw === undefined || raw.trim() === '' ? null : num(name, raw, 0, { min });
+function requiredNum(name: string, raw: string | undefined, min: number): number {
+  if (raw === undefined || raw.trim() === '') throw new Error(`${name} не задан: без него размер позиции не посчитать`);
+  return num(name, raw, 0, { min });
 }
 
 /** Читает .env (если есть) и окружение. Бросает ошибку при любой некорректности — бот не стартует. */
@@ -73,12 +72,9 @@ export function loadConfig(envFile = '.env'): Config {
   const entryMinutes = parseHhMm(entryTimeUtc);
   if (entryMinutes >= 8 * 60) throw new Error('ENTRY_TIME_UTC должно быть раньше экспирации 08:00 UTC');
 
-  const tradingDeposit = optNum('TRADING_DEPOSIT', e.TRADING_DEPOSIT, 1);
-  const marginPerLot = optNum('MARGIN_PER_LOT', e.MARGIN_PER_LOT, 1);
-  if ((tradingDeposit === null) !== (marginPerLot === null)) {
-    throw new Error('TRADING_DEPOSIT и MARGIN_PER_LOT задаются только вместе: по одной из них размер позиции не посчитать');
-  }
-  if (tradingDeposit !== null && marginPerLot !== null && tradingDeposit < marginPerLot) {
+  const tradingDeposit = requiredNum('TRADING_DEPOSIT', e.TRADING_DEPOSIT, 1);
+  const marginPerLot = requiredNum('MARGIN_PER_LOT', e.MARGIN_PER_LOT, 1);
+  if (tradingDeposit < marginPerLot) {
     throw new Error(`TRADING_DEPOSIT (${tradingDeposit}) меньше MARGIN_PER_LOT (${marginPerLot}): не хватает даже на 0.01 BTC`);
   }
   const bookLevelsAway = num('BOOK_LEVELS_AWAY', e.BOOK_LEVELS_AWAY, 0, { min: 0, int: true });
@@ -100,7 +96,6 @@ export function loadConfig(envFile = '.env'): Config {
     entryTimeUtc,
     entryMinutes,
     wingDistance: num('WING_DISTANCE', e.WING_DISTANCE, 1500, { min: 1 }),
-    qty: num('ORDER_QTY', e.ORDER_QTY, 0.01, { min: 0.0000001 }),
     tradingDeposit,
     marginPerLot,
     bookLevelsAway,

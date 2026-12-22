@@ -90,14 +90,6 @@ export class StateStore {
       if (parsed.version !== 1 || typeof parsed.days !== 'object' || parsed.days === null) {
         throw new Error(`Файл состояния ${path} имеет неизвестный формат`);
       }
-      // Файлы версий с теневым PnL (декабрь 2026): поля больше не используются — убираем при чтении,
-      // при следующем сохранении они исчезнут из файла. Формат остаётся version 1.
-      const legacy = parsed as unknown as Record<string, unknown>;
-      delete legacy.potentialCumulativePnl;
-      for (const d of Object.values(parsed.days) as unknown as Record<string, unknown>[]) {
-        delete d.shadow;
-        delete d.potentialDayPnl;
-      }
       this.state = parsed;
     }
   }

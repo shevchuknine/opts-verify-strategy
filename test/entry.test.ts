@@ -92,7 +92,7 @@ class FakeExchange {
 
 const baseCfg: Config = {
   apiKey: 'k', apiSecret: 's', dryRun: false, dryRunNow: false, baseUrl: '', entryTimeUtc: '05:45', entryMinutes: 345,
-  wingDistance: 1500, qty: 0.01, tradingDeposit: 500, marginPerLot: 25, bookLevelsAway: 0, minMinutesToExpiry: 75,
+  wingDistance: 1500, tradingDeposit: 500, marginPerLot: 25, bookLevelsAway: 0, minMinutesToExpiry: 75,
   sellRetries: 2, sellRetryPauseSec: 0.001, stateFile: '', logLevel: 'info', logTimestamps: false,
 };
 
@@ -131,17 +131,6 @@ test('вход: размер режет самая тонкая нога в пр
   const rec = await enter(two, { bookLevelsAway: 1 });
   assert.deepEqual(two.sent.map((o) => o.qty), ['0.15', '0.15', '0.15', '0.15']);
   assert.equal((rec.snapshot!.sizing as any).limitedBy, 'ATM-колл');
-});
-
-test('вход: без депозита максимум — ORDER_QTY, цена — лучший уровень (прежнее поведение)', async () => {
-  const ex = new FakeExchange(deepBooks(), 0);
-  await enter(ex, { tradingDeposit: null, marginPerLot: null });
-  assert.deepEqual(orders(ex), [
-    [CW, 'Buy', '10', '0.01'],
-    [PW, 'Buy', '10', '0.01'],
-    [AC, 'Sell', '150', '0.01'],
-    [AP, 'Sell', '150', '0.01'],
-  ]);
 });
 
 test('вход: свободных средств меньше депозита — размер по факту, совсем мало — пропуск без ордеров', async () => {
@@ -237,7 +226,7 @@ test('DRY_RUN: исполнение считается по уровням ст�
   assert.equal(rec.entry!.complete, true);
 });
 
-test('конфиг: депозит и маржа только вместе, уровни 0–24', () => {
+test('конфиг: депозит и маржа обязательны, уровни 0–24', () => {
   const saved = { ...process.env };
   const load = (env: Record<string, string>) => {
     process.env = { DRY_RUN: 'true', BYBIT_API_KEY: 'k', BYBIT_API_SECRET: 's', ...env };
@@ -249,11 +238,11 @@ test('конфиг: депозит и маржа только вместе, ур
   };
   const c = load({ TRADING_DEPOSIT: '500', MARGIN_PER_LOT: '25', BOOK_LEVELS_AWAY: '3' });
   assert.deepEqual([c.tradingDeposit, c.marginPerLot, c.bookLevelsAway], [500, 25, 3]);
-  const d = load({});
-  assert.deepEqual([d.tradingDeposit, d.marginPerLot, d.bookLevelsAway, d.qty], [null, null, 0, 0.01]);
-  assert.throws(() => load({ TRADING_DEPOSIT: '500' }), /только вместе/);
-  assert.throws(() => load({ MARGIN_PER_LOT: '25' }), /только вместе/);
+  const size = { TRADING_DEPOSIT: '500', MARGIN_PER_LOT: '25' };
+  assert.equal(load(size).bookLevelsAway, 0);
+  assert.throws(() => load({ MARGIN_PER_LOT: '25' }), /TRADING_DEPOSIT не задан/);
+  assert.throws(() => load({ TRADING_DEPOSIT: '500' }), /MARGIN_PER_LOT не задан/);
   assert.throws(() => load({ TRADING_DEPOSIT: '20', MARGIN_PER_LOT: '25' }), /меньше MARGIN_PER_LOT/);
-  assert.throws(() => load({ BOOK_LEVELS_AWAY: '25' }), /не больше 24/);
-  assert.throws(() => load({ BOOK_LEVELS_AWAY: '1.5' }), /целым/);
+  assert.throws(() => load({ ...size, BOOK_LEVELS_AWAY: '25' }), /не больше 24/);
+  assert.throws(() => load({ ...size, BOOK_LEVELS_AWAY: '1.5' }), /целым/);
 });

@@ -503,7 +503,7 @@ export class Bot {
   }
 
   /**
-   * Размер позиции: максимум (депозит / маржа на лот, либо ORDER_QTY), урезанный до объёма, который
+   * Размер позиции: максимум (депозит / маржа на лот), урезанный до объёма, который
    * помещается в разрешённые уровни стакана по каждой из четырёх ног. Расчёт сохраняется в snapshot.sizing.
    */
   private async planSize(
@@ -513,20 +513,17 @@ export class Bot {
   ): Promise<{ qty: number; problem: null } | { problem: string }> {
     const { cfg } = this;
     const step = Number(legs[0]!.inst.qtyStep);
-    let maxQty = cfg.qty;
-    if (cfg.tradingDeposit !== null && cfg.marginPerLot !== null) {
-      maxQty = qtyForCapital(cfg.tradingDeposit, cfg.marginPerLot, step);
-      // Депозит больше свободных средств: ATM отклонили бы по марже уже ПОСЛЕ покупки крыльев.
-      if (availableBalance < cfg.tradingDeposit) {
-        const affordable = qtyForCapital(availableBalance, cfg.marginPerLot, step);
-        const msg = `свободно ${availableBalance} $, меньше TRADING_DEPOSIT ${cfg.tradingDeposit} $`;
-        if (!(affordable > 0)) return { problem: `${msg}: не хватает на минимальную позицию` };
-        if (affordable < maxQty) {
-          const note = `${msg}: максимальный размер снижен с ${maxQty} до ${affordable} BTC`;
-          rec.notes.push(note);
-          log.warn(`${rec.day}: ${note}`);
-          maxQty = affordable;
-        }
+    let maxQty = qtyForCapital(cfg.tradingDeposit, cfg.marginPerLot, step);
+    // Депозит больше свободных средств: ATM отклонили бы по марже уже ПОСЛЕ покупки крыльев.
+    if (availableBalance < cfg.tradingDeposit) {
+      const affordable = qtyForCapital(availableBalance, cfg.marginPerLot, step);
+      const msg = `свободно ${availableBalance} $, меньше TRADING_DEPOSIT ${cfg.tradingDeposit} $`;
+      if (!(affordable > 0)) return { problem: `${msg}: не хватает на минимальную позицию` };
+      if (affordable < maxQty) {
+        const note = `${msg}: максимальный размер снижен с ${maxQty} до ${affordable} BTC`;
+        rec.notes.push(note);
+        log.warn(`${rec.day}: ${note}`);
+        maxQty = affordable;
       }
     }
     const problemOf = (q: number) =>
