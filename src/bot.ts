@@ -441,27 +441,36 @@ export class Bot {
     this.store.save();
 
     const qtyStep = Number(atmCall.qtyStep);
-    let wingsComplete = false;
     let sellsComplete = false;
     try {
-      // 4a. Крылья. Пут-крыло покупаем, только если колл-крыло куплено полностью.
-      const callWing = await this.buyWing(rec, callWingInst, qty);
-      const putWing = callWing?.complete ? await this.buyWing(rec, putWingInst, qty) : null;
-      wingsComplete = !!callWing?.complete && !!putWing?.complete;
+      // 4a. Крылья. Недобор не отменяет сделку, а уменьшает её: пут-крыло берём не больше купленного колл-крыла,
+      // K0 продаём не больше меньшего из крыльев. Излишек возможен только у колла и остаётся до расчёта:
+      // купленный опцион риска не добавляет.
+      const callFilled = await this.buyWing(rec, callWingInst, qty);
+      const putFilled = callFilled > 0 ? await this.buyWing(rec, putWingInst, callFilled) : 0;
+      const atmQty = Math.min(callFilled, putFilled);
 
-      if (!wingsComplete) {
-        const bought = [callWing, putWing].filter((w) => w && w.filled > 0).map((w) => `${w!.inst.symbol} x${w!.filled}`);
+      if (!(atmQty > 0)) {
         rec.skipReason = 'крылья купить не удалось — продаж нет';
         rec.notes.push(
-          bought.length ? `куплено без пары: ${bought.join(', ')} — будет закрыто по рынку` : 'ни одно крыло не куплено, позиции нет',
+          callFilled > 0
+            ? `куплено без пары: ${callWingInst.symbol} x${callFilled} — будет закрыто по рынку`
+            : 'ни одно крыло не куплено, позиции нет',
         );
         log.warn(`${day}: ${rec.skipReason}. ${rec.notes.at(-1)}`);
       } else {
-        // 4b. Продажи K0 — только теперь, когда оба крыла исполнены полностью.
+        if (atmQty < qty - EPS) {
+          const note =
+            `крылья куплены не полностью (колл ${callFilled}, пут ${putFilled} из ${qty}): размер сделки снижен до ${atmQty} BTC` +
+            (callFilled > atmQty + EPS ? `, лишние ${r2(callFilled - atmQty)} колл-крыла остаются до расчёта` : '');
+          rec.notes.push(note);
+          log.warn(`${day}: ${note}`);
+        }
+        // 4b. Продажи K0 — только теперь, когда куплены оба крыла.
         sellsComplete = await this.sellAtm(rec, [
-          { type: 'Call', atm: atmCall, wing: callWing!.inst },
-          { type: 'Put', atm: atmPut, wing: putWing!.inst },
-        ], qty, qtyStep);
+          { type: 'Call', atm: atmCall, wing: callWingInst },
+          { type: 'Put', atm: atmPut, wing: putWingInst },
+        ], atmQty, qtyStep);
       }
     } catch (e) {
       const msg = e instanceof EntryHalt ? e.message : `непредвиденная ошибка: ${errText(e)}`;
@@ -479,7 +488,7 @@ export class Bot {
     }
 
     // 5. Итог входа.
-    await this.reportEntry(rec, marginBefore, wingsComplete && sellsComplete).catch((e) =>
+    await this.reportEntry(rec, marginBefore, sellsComplete).catch((e) =>
       this.fail(rec, `не удалось собрать итог входа: ${errText(e)}`),
     );
     this.finishEntryPhase(rec, rec.skipReason ?? 'исполненных ордеров нет');
@@ -645,8 +654,9 @@ export class Bot {
   /**
    * Покупка одного крыла на выбранном страйке: свежий стакан, до двух попыток IOC по цене последнего
    * разрешённого уровня ask. Исполнение идёт от лучшей цены. Другой страйк не пробуем.
+   * Возвращает фактически купленный объём (0 — ничего).
    */
-  private async buyWing(rec: DayRecord, i: Instrument, target: number): Promise<{ inst: Instrument; filled: number; complete: boolean } | null> {
+  private async buyWing(rec: DayRecord, i: Instrument, target: number): Promise<number> {
     const type = i.type;
     let filled = 0;
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -658,14 +668,10 @@ export class Bot {
       const remaining = Number((target - filled).toFixed(10));
       const rep = await this.limitIoc(rec, i, `W${type[0]}${attempt + 1}`, 'Buy', levels, remaining);
       filled = Number((filled + rep.filledQty).toFixed(10));
-      if (filled >= target - EPS) return { inst: i, filled, complete: true };
+      if (filled >= target - EPS) return filled;
     }
-    if (filled > Number(i.qtyStep) / 2) {
-      this.fail(rec, `крыло ${i.symbol} куплено частично: ${filled} из ${target}`);
-      return { inst: i, filled, complete: false };
-    }
-    log.warn(`Крыло ${type}: купить ${i.symbol} не удалось`);
-    return null;
+    log.warn(filled > 0 ? `Крыло ${i.symbol} куплено частично: ${filled} из ${target}` : `Крыло ${type}: купить ${i.symbol} не удалось`);
+    return filled;
   }
 
   /** Продажа K0 с обеих сторон: первая попытка и до sellRetries повторов с паузой, каждый раз по свежему стакану. */

@@ -164,17 +164,50 @@ test('вход: в стакане меньше минимального лота
   assert.equal(ex.sent.length, 0);
 });
 
-test('вход: крыло недобрано после второй попытки — продаж нет, купленное закрывается по рынку', async () => {
+test('вход: колл-крыло недобрано — пут-крыло и ATM берутся на купленный объём', async () => {
   const ex = new FakeExchange(deepBooks());
   ex.beforeMatch = (n) => {
-    if (n === 0) ex.books[CW]!.asks = lv([10, 0.05]);
+    if (n === 0) ex.books[CW]!.asks = lv([10, 0.15]);
+  };
+  const rec = await enter(ex, { bookLevelsAway: 2 });
+  assert.deepEqual(Object.fromEntries(ex.positions), { [CW]: 0.15, [PW]: 0.15, [AC]: -0.15, [AP]: -0.15 });
+  assert.equal(rec.phase, 'open');
+  assert.equal(rec.entry!.complete, true);
+  assert.match(rec.notes[0]!, /снижен до 0.15 BTC$/);
+});
+
+test('вход: пут-крыло недобрано — ATM по меньшему крылу, излишек колла остаётся', async () => {
+  const ex = new FakeExchange(deepBooks());
+  ex.beforeMatch = (n) => {
+    if (n === 1) ex.books[PW]!.asks = lv([10, 0.15]);
+  };
+  const rec = await enter(ex, { bookLevelsAway: 2 });
+  assert.deepEqual(Object.fromEntries(ex.positions), { [CW]: 0.2, [PW]: 0.15, [AC]: -0.15, [AP]: -0.15 });
+  assert.ok(!ex.sent.some((o) => o.orderType === 'Market'));
+  assert.equal(rec.closeWings, false);
+  assert.match(rec.notes[0]!, /лишние 0.05 колл-крыла/);
+});
+
+test('вход: пут-крыло не куплено совсем — продаж нет, колл-крыло закрывается по рынку', async () => {
+  const ex = new FakeExchange(deepBooks());
+  ex.beforeMatch = (n) => {
+    if (n === 1) ex.books[PW]!.asks = [];
   };
   const rec = await enter(ex, { bookLevelsAway: 2 });
   assert.ok(!ex.sent.some((o) => o.symbol === AC || o.symbol === AP));
   assert.equal(ex.sent.at(-1)!.orderType, 'Market');
-  assert.equal(ex.sent.at(-1)!.qty, '0.05');
   assert.equal(ex.positions.get(CW), 0);
   assert.match(rec.skipReason!, /крылья/);
+});
+
+test('вход: ни одно крыло не куплено — пропуск без позиции', async () => {
+  const ex = new FakeExchange(deepBooks());
+  ex.beforeMatch = () => {
+    ex.books[CW]!.asks = [];
+  };
+  const rec = await enter(ex, { bookLevelsAway: 2 });
+  assert.equal(rec.phase, 'skipped');
+  assert.equal(ex.sent.length, 1);
 });
 
 test('вход: ATM продан частично — остаток идёт повторами по свежему стакану', async () => {
