@@ -133,14 +133,15 @@ test('вход: размер режет самая тонкая нога в пр
   assert.equal((rec.snapshot!.sizing as any).limitedBy, 'ATM-колл');
 });
 
-test('вход: свободных средств меньше депозита — размер по факту, совсем мало — пропуск без ордеров', async () => {
-  const ex = new FakeExchange(deepBooks(), 80);
-  const rec = await enter(ex, { bookLevelsAway: 2 });
-  assert.equal(ex.sent[0]!.qty, '0.03');
-  assert.match(rec.notes[0]!, /снижен с 0.2 до 0.03/);
-  const poor = new FakeExchange(deepBooks(), 20);
-  assert.equal((await enter(poor)).phase, 'skipped');
+test('вход: свободных средств меньше депозита — пропуск без ордеров, ровно депозит — вход', async () => {
+  const poor = new FakeExchange(deepBooks(), 499.99);
+  const rec = await enter(poor, { bookLevelsAway: 2 });
+  assert.equal(rec.phase, 'skipped');
+  assert.match(rec.skipReason!, /свободно 499.99 \$, меньше TRADING_DEPOSIT 500/);
   assert.equal(poor.sent.length, 0);
+  const exact = new FakeExchange(deepBooks(), 500);
+  await enter(exact, { bookLevelsAway: 2 });
+  assert.equal(exact.sent[0]!.qty, '0.20');
 });
 
 test('вход: в стакане меньше минимального лота — пропуск без ордеров', async () => {

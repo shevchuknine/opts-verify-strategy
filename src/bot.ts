@@ -513,19 +513,11 @@ export class Bot {
   ): Promise<{ qty: number; problem: null } | { problem: string }> {
     const { cfg } = this;
     const step = Number(legs[0]!.inst.qtyStep);
-    let maxQty = qtyForCapital(cfg.tradingDeposit, cfg.marginPerLot, step);
-    // Депозит больше свободных средств: ATM отклонили бы по марже уже ПОСЛЕ покупки крыльев.
+    // Проверка до первого ордера: иначе ATM отклонили бы по марже уже ПОСЛЕ покупки крыльев.
     if (availableBalance < cfg.tradingDeposit) {
-      const affordable = qtyForCapital(availableBalance, cfg.marginPerLot, step);
-      const msg = `свободно ${availableBalance} $, меньше TRADING_DEPOSIT ${cfg.tradingDeposit} $`;
-      if (!(affordable > 0)) return { problem: `${msg}: не хватает на минимальную позицию` };
-      if (affordable < maxQty) {
-        const note = `${msg}: максимальный размер снижен с ${maxQty} до ${affordable} BTC`;
-        rec.notes.push(note);
-        log.warn(`${rec.day}: ${note}`);
-        maxQty = affordable;
-      }
+      return { problem: `свободно ${availableBalance} $, меньше TRADING_DEPOSIT ${cfg.tradingDeposit} $` };
     }
+    const maxQty = qtyForCapital(cfg.tradingDeposit, cfg.marginPerLot, step);
     const problemOf = (q: number) =>
       legs.map(({ inst: i }) => checkQty(q, Number(i.minOrderQty), Number(i.maxOrderQty), Number(i.qtyStep))).find((x) => x) ?? null;
     const maxProblem = problemOf(maxQty);
