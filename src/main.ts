@@ -15,7 +15,7 @@ async function main(): Promise<void> {
   setLogDebug(cfg.logLevel === 'debug');
 
   const api = new Bybit(cfg.baseUrl, cfg.apiKey, cfg.apiSecret);
-  const store = new StateStore(cfg.dryRunNow ? null : cfg.stateFile);
+  const store = new StateStore(cfg.stateFile);
   const stopper = new AbortController();
   const bot = new Bot(cfg, api, store, stopper.signal);
 
@@ -37,8 +37,7 @@ async function main(): Promise<void> {
   process.on('SIGTERM', () => onSignal('SIGTERM'));
 
   await bot.start();
-  if (cfg.dryRunNow) await bot.runOnceNow();
-  else await bot.runLoop();
+  await bot.runLoop();
   log.info('Остановлен');
 }
 

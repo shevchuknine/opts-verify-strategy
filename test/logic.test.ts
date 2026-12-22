@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   checkQty,
+  ENTRY_GRACE_MS,
   dayResult,
   depthOf,
   entryMsForDay,
@@ -143,19 +144,16 @@ test('наличие bid', () => {
 });
 
 test('решение о пропуске', () => {
-  const expiryMs = expiryMsForDay('2026-11-16');
-  const base = {
-    nowMs: entryMsForDay('2026-11-16', 345),
-    expiryMs,
-    minMinutesToExpiry: 75,
-    alreadyHandledToday: false,
-  };
+  const entryMs = entryMsForDay('2026-11-16', 345);
+  const base = { entryMs, nowMs: entryMs, startedMs: entryMs - 3_600_000 };
   assert.equal(skipReason(base), null);
-  assert.match(skipReason({ ...base, alreadyHandledToday: true })!, /уже/);
-  // 06:45 — ровно 75 минут: можно; 06:45:01 — уже нельзя.
-  assert.equal(skipReason({ ...base, nowMs: expiryMs - 75 * 60_000 }), null);
-  assert.match(skipReason({ ...base, nowMs: expiryMs - 75 * 60_000 + 1000 })!, /до экспирации/);
-  assert.match(skipReason({ ...base, nowMs: expiryMs + 1 })!, /до экспирации/);
+  // Штатный вход срабатывает чуть позже 05:45:00 — это не опоздание.
+  assert.equal(skipReason({ ...base, nowMs: entryMs + 5_000 }), null);
+  assert.equal(skipReason({ ...base, nowMs: entryMs + ENTRY_GRACE_MS }), null);
+  assert.match(skipReason({ ...base, nowMs: entryMs + ENTRY_GRACE_MS + 1 })!, /время входа 05:45 UTC пропущено/);
+  // Запуск после времени входа — пропуск без всякого допуска; за секунду до — вход.
+  assert.equal(skipReason({ ...base, startedMs: entryMs - 1_000 }), null);
+  assert.match(skipReason({ ...base, startedMs: entryMs + 1, nowMs: entryMs + 2 })!, /запущен в 05:45 UTC, после времени входа/);
   assert.match(skipReason({ ...base, openPositions: 1, openOrders: 0 })!, /позиции/);
   assert.match(skipReason({ ...base, openPositions: 0, openOrders: 2 })!, /ордера/);
   assert.match(skipReason({ ...base, atmFound: false })!, /нет торгуемых/);

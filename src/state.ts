@@ -30,7 +30,6 @@ export interface OrderReport {
   ackMs: number | null;
   /** Время от отправки до последнего исполнения (по времени биржи), мс */
   fillMs: number | null;
-  simulated: boolean;
   note: string | null;
 }
 
@@ -38,7 +37,6 @@ export type Phase = 'entering' | 'open' | 'skipped' | 'settled';
 
 export interface DayRecord {
   day: string;
-  dryRun: boolean;
   phase: Phase;
   expiryMs: number;
   skipReason: string | null;
@@ -60,10 +58,9 @@ export interface State {
   days: Record<string, DayRecord>;
 }
 
-export function newDayRecord(day: string, dryRun: boolean, expiryMs: number): DayRecord {
+export function newDayRecord(day: string, expiryMs: number): DayRecord {
   return {
     day,
-    dryRun,
     phase: 'entering',
     expiryMs,
     skipReason: null,
@@ -81,10 +78,9 @@ export function newDayRecord(day: string, dryRun: boolean, expiryMs: number): Da
 export class StateStore {
   state: State;
 
-  /** path=null — состояние только в памяти (разовый прогон DRY_RUN_NOW). */
-  constructor(private readonly path: string | null) {
+  constructor(private readonly path: string) {
     this.state = { version: 1, cumulativePnl: 0, daysSettled: 0, days: {} };
-    if (path && existsSync(path)) {
+    if (existsSync(path)) {
       // Повреждённый файл — намеренно фатальная ошибка: без состояния возможен повторный вход.
       const parsed = JSON.parse(readFileSync(path, 'utf8')) as State;
       if (parsed.version !== 1 || typeof parsed.days !== 'object' || parsed.days === null) {
@@ -95,7 +91,6 @@ export class StateStore {
   }
 
   save(): void {
-    if (!this.path) return;
     const tmp = this.path + '.tmp';
     writeFileSync(tmp, JSON.stringify(this.state, null, 2));
     renameSync(tmp, this.path);

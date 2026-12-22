@@ -1,14 +1,18 @@
 // Вход целиком на поддельной бирже: сопоставление IOC по стакану, позиции, ордера.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { Bot } from '../src/bot.ts';
 import type { Bybit, OrderRequest } from '../src/bybit.ts';
 import { loadConfig, type Config } from '../src/config.ts';
-import { expiryMsForDay, type BookLevel } from '../src/logic.ts';
+import { entryMsForDay, expiryMsForDay, type BookLevel } from '../src/logic.ts';
 import { StateStore, type DayRecord } from '../src/state.ts';
 
 const DAY = '2026-12-23';
 const EXPIRY = expiryMsForDay(DAY);
+const ENTRY = entryMsForDay(DAY, 345);
 const CW = 'BTC-23DEC26-66500-C-USDT';
 const PW = 'BTC-23DEC26-63500-P-USDT';
 const AC = 'BTC-23DEC26-65000-C-USDT';
@@ -30,7 +34,10 @@ class FakeExchange {
   /** Вызывается перед сопоставлением n-го ордера (с 0): стакан успел измениться. */
   beforeMatch: (n: number) => void = () => {};
   constructor(public books: Record<string, Book>, public available = 1000) {}
-  now = () => EXPIRY - 2 * 3_600_000;
+  /** Обычный вход срабатывает на доли секунды позже 05:45:00. */
+  time = ENTRY + 300;
+  now = () => this.time;
+  syncTime = async () => 0;
   getWallet = async () => ({
     totalEquity: this.available, totalWalletBalance: this.available, totalAvailableBalance: this.available,
     totalInitialMargin: 0, totalMaintenanceMargin: 0, accountIMRate: 0, accountMMRate: 0, coins: [],
@@ -91,15 +98,31 @@ class FakeExchange {
 }
 
 const baseCfg: Config = {
-  apiKey: 'k', apiSecret: 's', dryRun: false, dryRunNow: false, baseUrl: '', entryTimeUtc: '05:45', entryMinutes: 345,
-  wingDistance: 1500, tradingDeposit: 500, marginPerLot: 25, bookLevelsAway: 0, minMinutesToExpiry: 75,
-  sellRetries: 2, sellRetryPauseSec: 0.001, stateFile: '', logLevel: 'info',
+  apiKey: 'k', apiSecret: 's', baseUrl: '', entryTimeUtc: '05:45', entryMinutes: 345,
+  wingDistance: 1500, tradingDeposit: 500, marginPerLot: 25, bookLevelsAway: 0,
+  stateFile: '', logLevel: 'info',
 };
 
-async function enter(ex: FakeExchange, cfg: Partial<Config> = {}): Promise<DayRecord> {
-  const store = new StateStore(null);
+const newStore = () => new StateStore(join(mkdtempSync(join(tmpdir(), 'entry-')), 'state.json'));
+
+/** Внутренности бота для тестов: шаг цикла, вход и паузы, которые в тестах не ждём. */
+interface BotInternals {
+  doEntry(day: string, expiryMs: number): Promise<void>;
+  tick(): Promise<{ at: number; why: string }>;
+  pause(ms: number): Promise<void>;
+}
+
+function makeBot(ex: FakeExchange, store: StateStore, cfg: Partial<Config> = {}) {
   const bot = new Bot({ ...baseCfg, ...cfg }, ex as unknown as Bybit, store, new AbortController().signal);
-  await (bot as unknown as { doEntry(d: string, e: number, s: boolean): Promise<void> }).doEntry(DAY, EXPIRY, true);
+  const inner = bot as unknown as BotInternals;
+  const pauses: number[] = [];
+  inner.pause = async (ms) => void pauses.push(ms);
+  return { bot, inner, pauses };
+}
+
+async function enter(ex: FakeExchange, cfg: Partial<Config> = {}): Promise<DayRecord> {
+  const store = newStore();
+  await makeBot(ex, store, cfg).inner.doEntry(DAY, EXPIRY);
   // Инвариант при любом исходе: проданное покрыто крылом своей стороны.
   const p = (s: string) => ex.positions.get(s) ?? 0;
   assert.ok(p(CW) + p(AC) >= -1e-9, 'непокрытый колл');
@@ -218,19 +241,110 @@ test('вход: ATM продан частично — остаток идёт п
   assert.equal(rec.entry!.complete, true);
 });
 
-test('DRY_RUN: исполнение считается по уровням стакана, а не по предельной цене', async () => {
+test('вход: ATM — первая попытка и 5 повторов с паузой 10 с', async () => {
   const ex = new FakeExchange(deepBooks());
-  const rec = await enter(ex, { dryRun: true, bookLevelsAway: 2 });
+  const { inner, pauses } = makeBot(ex, newStore());
+  const orig = ex.getOrderbook;
+  ex.getOrderbook = async (s, n) => {
+    if (s === AC) ex.books[AC]!.bids = lv([150, 1]);
+    return orig(s, n);
+  };
+  // К моменту сопоставления bid каждый раз уходит ниже лимита.
+  ex.beforeMatch = () => {
+    ex.books[AC]!.bids = lv([1, 1]);
+  };
+  await inner.doEntry(DAY, EXPIRY);
+  assert.equal(ex.sent.filter((o) => o.symbol === AC).length, 6);
+  assert.equal(pauses.filter((ms) => ms === 10_000).length, 5);
+});
+
+test('цикл: штатный вход чуть позже 05:45 состоялся', async () => {
+  const ex = new FakeExchange(deepBooks());
+  ex.time = ENTRY - 600_000;
+  const store = newStore();
+  const { bot, inner } = makeBot(ex, store);
+  await bot.start();
+  assert.equal((await inner.tick()).at, ENTRY);
+  ex.time = ENTRY + 4_000;
+  await inner.tick();
+  assert.equal(store.state.days[DAY]!.phase, 'open');
+  assert.equal(ex.sent.length, 4);
+});
+
+test('цикл: запуск после 05:45 — пропуск дня, следующий вход завтра', async () => {
+  const ex = new FakeExchange(deepBooks());
+  ex.time = ENTRY + 30_000; // в пределах допуска штатного входа, но бот только что запущен
+  const store = newStore();
+  const { bot, inner } = makeBot(ex, store);
+  await bot.start();
+  await inner.tick();
+  assert.equal(store.state.days[DAY]!.phase, 'skipped');
+  assert.match(store.state.days[DAY]!.skipReason!, /после времени входа/);
   assert.equal(ex.sent.length, 0);
-  assert.equal(rec.orders.length, 4);
-  assert.equal(rec.orders[0]!.avgPrice, 12.5);
-  assert.equal(rec.entry!.complete, true);
+  assert.equal((await inner.tick()).at, ENTRY + 86_400_000);
+});
+
+test('цикл: бот запущен вовремя, но в 05:45 биржа недоступна — пропуск дня', async () => {
+  const ex = new FakeExchange(deepBooks());
+  ex.time = ENTRY - 600_000;
+  const store = newStore();
+  const { bot, inner } = makeBot(ex, store);
+  await bot.start();
+  ex.time = ENTRY + 1_000;
+  const orig = ex.getBtcOptionPositions;
+  ex.getBtcOptionPositions = async () => {
+    throw new Error('сеть');
+  };
+  await assert.rejects(inner.tick());
+  assert.equal(store.state.days[DAY], undefined);
+  ex.getBtcOptionPositions = orig;
+  ex.time = ENTRY + 300_000;
+  await inner.tick();
+  assert.match(store.state.days[DAY]!.skipReason!, /пропущено/);
+  assert.equal(ex.sent.length, 0);
+});
+
+test('старт: API недоступен — ошибка, которая завершает процесс', async () => {
+  for (const method of ['syncTime', 'getWallet', 'getBtcOptionInstruments', 'getTickers', 'getOrderbook'] as const) {
+    const ex = new FakeExchange(deepBooks());
+    ex[method] = async () => {
+      throw new Error('API недоступен');
+    };
+    await assert.rejects(makeBot(ex, newStore()).bot.start(), /проверка API при старте не прошла: API недоступен/);
+  }
+});
+
+test('рестарт после 05:45 с открытой сделкой: новых ордеров нет, сделка ждёт расчёта', async () => {
+  const ex = new FakeExchange(deepBooks());
+  const store = newStore();
+  await makeBot(ex, store).inner.doEntry(DAY, EXPIRY);
+  assert.equal(ex.sent.length, 4);
+  ex.time = ENTRY + 1_800_000;
+  const { bot, inner } = makeBot(ex, store);
+  await bot.start();
+  const wake = await inner.tick();
+  assert.equal(store.state.days[DAY]!.phase, 'open');
+  assert.equal(ex.sent.length, 4);
+  assert.match(wake.why, /расчёт позиции/);
+});
+
+test('рестарт посреди входа: повторного входа нет, исполненное остаётся в сделке', async () => {
+  const ex = new FakeExchange(deepBooks());
+  const store = newStore();
+  await makeBot(ex, store).inner.doEntry(DAY, EXPIRY);
+  store.state.days[DAY]!.phase = 'entering';
+  ex.time = ENTRY + 60_000;
+  const { bot, inner } = makeBot(ex, store);
+  await bot.start();
+  await inner.tick();
+  assert.equal(store.state.days[DAY]!.phase, 'open');
+  assert.equal(ex.sent.length, 4);
 });
 
 test('конфиг: депозит и маржа обязательны, уровни 0–24', () => {
   const saved = { ...process.env };
   const load = (env: Record<string, string>) => {
-    process.env = { DRY_RUN: 'true', BYBIT_API_KEY: 'k', BYBIT_API_SECRET: 's', ...env };
+    process.env = { BYBIT_API_KEY: 'k', BYBIT_API_SECRET: 's', ...env };
     try {
       return loadConfig('/нет-такого-файла');
     } finally {
