@@ -10,6 +10,7 @@ import { publicParams, type Config } from './config.ts';
 import { errText, log } from './log.ts';
 import {
   checkQty,
+  depthOf,
   dayResult,
   entryMsForDay,
   expiryMsForDay,
@@ -20,13 +21,18 @@ import {
   maxLoss,
   nextDay,
   premiums,
+  qtyForCapital,
   r2,
   selectAtmStrike,
   sellableQty,
   shouldCloseWings,
+  sizeByDepth,
   skipReason,
+  usableLevels,
   utcDay,
+  walkBook,
   wingStrike,
+  type BookLevel,
   type OptType,
   type Side,
 } from './logic.ts';
@@ -404,14 +410,10 @@ export class Bot {
     );
     log.debug('Перед входом: рынок и выбранные страйки', rec.snapshot);
 
-    const used = [atmCall, atmPut, inst('Call', callWingCand ?? NaN), inst('Put', putWingCand ?? NaN)].filter((i): i is Instrument => !!i);
-    const qtyProblem =
-      used.map((i) => checkQty(cfg.qty, Number(i.minOrderQty), Number(i.maxOrderQty), Number(i.qtyStep))).find((x) => x) ?? null;
     reason = skipReason({
       ...time,
       nowMs: api.now(),
       atmFound: true,
-      qtyProblem,
       atmCallHasBid: hasBid(tAtmCall),
       atmPutHasBid: hasBid(tAtmPut),
       callWingStrike: callWingK,
@@ -419,10 +421,21 @@ export class Bot {
     });
     if (reason) return this.skip(rec, reason);
 
-    // 3. Маржа до входа. С этого места день считается использованным: запись в файл ДО первого ордера.
-    const before = await api.getWallet();
-    const marginBefore = marginOf(before);
+    // 3. Маржа до входа и размер позиции. Стакан читаем последним, чтобы он был как можно свежее к первому ордеру.
+    const marginBefore = marginOf(await api.getWallet());
     log.debug('Маржа счёта до входа, $', marginBefore);
+    const callWingInst = inst('Call', callWingK!)!;
+    const putWingInst = inst('Put', putWingK!)!;
+    const size = await this.planSize(rec, marginBefore.availableBalance, [
+      { name: 'колл-крыло', inst: callWingInst, side: 'Buy' },
+      { name: 'пут-крыло', inst: putWingInst, side: 'Buy' },
+      { name: 'ATM-колл', inst: atmCall, side: 'Sell' },
+      { name: 'ATM-пут', inst: atmPut, side: 'Sell' },
+    ]);
+    if (size.problem !== null) return this.skip(rec, size.problem);
+    const qty = size.qty;
+
+    // С этого места день считается использованным: запись в файл ДО первого ордера.
     if (scheduled && this.store.state.days[day]) return; // на случай гонки — второй раз не входим
     this.store.state.days[day] = rec;
     this.store.save();
@@ -432,8 +445,8 @@ export class Bot {
     let sellsComplete = false;
     try {
       // 4a. Крылья. Пут-крыло покупаем, только если колл-крыло куплено полностью.
-      const callWing = await this.buyWing(rec, inst('Call', callWingK!)!);
-      const putWing = callWing?.complete ? await this.buyWing(rec, inst('Put', putWingK!)!) : null;
+      const callWing = await this.buyWing(rec, callWingInst, qty);
+      const putWing = callWing?.complete ? await this.buyWing(rec, putWingInst, qty) : null;
       wingsComplete = !!callWing?.complete && !!putWing?.complete;
 
       if (!wingsComplete) {
@@ -448,7 +461,7 @@ export class Bot {
         sellsComplete = await this.sellAtm(rec, [
           { type: 'Call', atm: atmCall, wing: callWing!.inst },
           { type: 'Put', atm: atmPut, wing: putWing!.inst },
-        ], qtyStep);
+        ], qty, qtyStep);
       }
     } catch (e) {
       const msg = e instanceof EntryHalt ? e.message : `непредвиденная ошибка: ${errText(e)}`;
@@ -471,6 +484,77 @@ export class Bot {
     );
     this.finishEntryPhase(rec, rec.skipReason ?? 'исполненных ордеров нет');
     if (rec.phase === 'skipped') this.emitSummary(rec);
+  }
+
+  /** Читает одну сторону стакана в пределах BOOK_LEVELS_AWAY: ask для покупки, bid для продажи. */
+  private async readLevels(symbol: string, side: Side): Promise<BookLevel[]> {
+    const { bookLevelsAway } = this.cfg;
+    const book = await this.api.getOrderbook(symbol, bookLevelsAway + 1);
+    return usableLevels(side === 'Buy' ? book.asks : book.bids, bookLevelsAway);
+  }
+
+  /**
+   * Размер позиции: максимум (депозит / маржа на лот, либо ORDER_QTY), урезанный до объёма, который
+   * помещается в разрешённые уровни стакана по каждой из четырёх ног. Расчёт сохраняется в snapshot.sizing.
+   */
+  private async planSize(
+    rec: DayRecord,
+    availableBalance: number,
+    legs: { name: string; inst: Instrument; side: Side }[],
+  ): Promise<{ qty: number; problem: null } | { problem: string }> {
+    const { cfg } = this;
+    const step = Number(legs[0]!.inst.qtyStep);
+    let maxQty = cfg.qty;
+    if (cfg.tradingDeposit !== null && cfg.marginPerLot !== null) {
+      maxQty = qtyForCapital(cfg.tradingDeposit, cfg.marginPerLot, step);
+      // Депозит больше свободных средств: ATM отклонили бы по марже уже ПОСЛЕ покупки крыльев.
+      if (availableBalance < cfg.tradingDeposit) {
+        const affordable = qtyForCapital(availableBalance, cfg.marginPerLot, step);
+        const msg = `свободно ${availableBalance} $, меньше TRADING_DEPOSIT ${cfg.tradingDeposit} $`;
+        if (!(affordable > 0)) return { problem: `${msg}: не хватает на минимальную позицию` };
+        if (affordable < maxQty) {
+          const note = `${msg}: максимальный размер снижен с ${maxQty} до ${affordable} BTC`;
+          rec.notes.push(note);
+          log.warn(`${rec.day}: ${note}`);
+          maxQty = affordable;
+        }
+      }
+    }
+    const problemOf = (q: number) =>
+      legs.map(({ inst: i }) => checkQty(q, Number(i.minOrderQty), Number(i.maxOrderQty), Number(i.qtyStep))).find((x) => x) ?? null;
+    const maxProblem = problemOf(maxQty);
+    if (maxProblem) return { problem: `объём не проходит фильтр инструмента: ${maxProblem}` };
+
+    const books = await Promise.all(
+      legs.map(async (l) => {
+        const levels = await this.readLevels(l.inst.symbol, l.side);
+        return { ...l, levels, depth: depthOf(levels) };
+      }),
+    );
+    const { qty, limitedBy } = sizeByDepth(maxQty, books, step);
+    rec.snapshot!.sizing = {
+      tradingDeposit: cfg.tradingDeposit,
+      marginPerLot: cfg.marginPerLot,
+      maxQty,
+      levelsAway: cfg.bookLevelsAway,
+      qty,
+      limitedBy,
+      legs: books.map((b) => ({
+        symbol: b.inst.symbol,
+        side: b.side,
+        depth: b.depth,
+        levels: b.levels.map((l) => [l.price, l.size]),
+        expectedAvgPrice: r2(walkBook(b.levels, qty).avgPrice),
+      })),
+    };
+    log.info(
+      `Размер: ${qty} BTC из максимальных ${maxQty}${limitedBy ? ` (ограничивает ${limitedBy})` : ''}; ` +
+        `стакан до ${cfg.bookLevelsAway} ур. от лучшей цены: ` +
+        books.map((b) => `${b.name} ${b.depth} до цены ${b.levels.at(-1)?.price ?? 'нет'}`).join(', '),
+    );
+    const problem = problemOf(qty);
+    if (problem) return { problem: `в стакане не набрать минимальный объём (${limitedBy}): ${problem}` };
+    return { qty, problem: null };
   }
 
   private unresolved(rec: DayRecord): boolean {
@@ -559,41 +643,41 @@ export class Bot {
   }
 
   /**
-   * Покупка одного крыла на выбранном страйке: свежий ask, до двух попыток IOC по ask
-   * (если ask успели забрать). Предела цены нет. Другой страйк не пробуем.
+   * Покупка одного крыла на выбранном страйке: свежий стакан, до двух попыток IOC по цене последнего
+   * разрешённого уровня ask. Исполнение идёт от лучшей цены. Другой страйк не пробуем.
    */
-  private async buyWing(rec: DayRecord, i: Instrument): Promise<{ inst: Instrument; filled: number; complete: boolean } | null> {
-    const { cfg, api } = this;
+  private async buyWing(rec: DayRecord, i: Instrument, target: number): Promise<{ inst: Instrument; filled: number; complete: boolean } | null> {
     const type = i.type;
     let filled = 0;
     for (let attempt = 0; attempt < 2; attempt++) {
-      const t = await this.readDuringEntry(() => api.getTicker(i.symbol));
-      if (!isWingBuyable(t)) {
-        log.info(`Крыло ${i.symbol}: нет ask с объёмом (ask ${t?.ask || 'нет'} x${t?.askSize ?? 0})${attempt ? ', 2-я попытка' : ''}`);
+      const levels = await this.readDuringEntry(() => this.readLevels(i.symbol, 'Buy'));
+      if (!levels.length) {
+        log.info(`Крыло ${i.symbol}: нет ask с объёмом${attempt ? ', 2-я попытка' : ''}`);
         break;
       }
-      const remaining = Number((cfg.qty - filled).toFixed(10));
-      const rep = await this.limitIoc(rec, i, `W${type[0]}${attempt + 1}`, 'Buy', t!.ask, remaining);
+      const remaining = Number((target - filled).toFixed(10));
+      const rep = await this.limitIoc(rec, i, `W${type[0]}${attempt + 1}`, 'Buy', levels, remaining);
       filled = Number((filled + rep.filledQty).toFixed(10));
-      if (filled >= cfg.qty - EPS) return { inst: i, filled, complete: true };
+      if (filled >= target - EPS) return { inst: i, filled, complete: true };
     }
     if (filled > Number(i.qtyStep) / 2) {
-      this.fail(rec, `крыло ${i.symbol} куплено частично: ${filled} из ${cfg.qty}`);
+      this.fail(rec, `крыло ${i.symbol} куплено частично: ${filled} из ${target}`);
       return { inst: i, filled, complete: false };
     }
     log.warn(`Крыло ${type}: купить ${i.symbol} не удалось`);
     return null;
   }
 
-  /** Продажа K0 с обеих сторон: первая попытка и до sellRetries повторов с паузой, каждый раз по новому bid. */
+  /** Продажа K0 с обеих сторон: первая попытка и до sellRetries повторов с паузой, каждый раз по свежему стакану. */
   private async sellAtm(
     rec: DayRecord,
     sides: { type: OptType; atm: Instrument; wing: Instrument }[],
+    target: number,
     qtyStep: number,
   ): Promise<boolean> {
-    const { cfg, api } = this;
+    const { cfg } = this;
     const sold = new Map<OptType, number>(sides.map((s) => [s.type, 0]));
-    const pending = () => sides.filter((s) => sold.get(s.type)! < cfg.qty - EPS);
+    const pending = () => sides.filter((s) => sold.get(s.type)! < target - EPS);
     let n = 0;
     for (let attempt = 0; attempt <= cfg.sellRetries && pending().length; attempt++) {
       if (attempt > 0) {
@@ -603,24 +687,24 @@ export class Bot {
       for (const s of pending()) {
         const already = sold.get(s.type)!;
         // Покрытие — по фактическим позициям: продаём не больше, чем (крыло − уже проданное на бирже).
-        const cover = await this.coverage(s.wing.symbol, s.atm.symbol);
-        const qty = sellableQty(cfg.qty, already, cover.wingLong, cover.atmShort, qtyStep);
+        const cover = await this.coverage(s.wing.symbol, s.atm.symbol, target);
+        const qty = sellableQty(target, already, cover.wingLong, cover.atmShort, qtyStep);
         if (qty <= 0) {
           this.fail(rec, `продажа ${s.atm.symbol} не отправлена: нет покрытия (крыло ${cover.wingLong}, уже продано на бирже ${cover.atmShort}, по записям бота ${already})`);
-          if (cover.atmShort >= cfg.qty - EPS) sold.set(s.type, cover.atmShort);
+          if (cover.atmShort >= target - EPS) sold.set(s.type, cover.atmShort);
           continue;
         }
-        const t = await this.readDuringEntry(() => api.getTicker(s.atm.symbol));
-        if (!hasBid(t)) {
+        const levels = await this.readDuringEntry(() => this.readLevels(s.atm.symbol, 'Sell'));
+        if (!levels.length) {
           log.warn(`Продажа ${s.atm.symbol}: bid отсутствует, попытка ${attempt + 1} пропущена`);
           continue;
         }
-        const rep = await this.limitIoc(rec, s.atm, `S${s.type[0]}${++n}`, 'Sell', t!.bid, qty);
+        const rep = await this.limitIoc(rec, s.atm, `S${s.type[0]}${++n}`, 'Sell', levels, qty);
         sold.set(s.type, Number((already + rep.filledQty).toFixed(10)));
       }
     }
     for (const s of pending()) {
-      const msg = `продажа ${s.atm.symbol} не исполнена полностью (${sold.get(s.type)} из ${cfg.qty}) после всех повторов`;
+      const msg = `продажа ${s.atm.symbol} не исполнена полностью (${sold.get(s.type)} из ${target}) после всех повторов`;
       rec.notes.push(msg);
       log.warn(`${rec.day}: ${msg}`);
     }
@@ -636,7 +720,7 @@ export class Bot {
     }
   }
 
-  private async coverage(wingSymbol: string, atmSymbol: string): Promise<{ wingLong: number; atmShort: number }> {
+  private async coverage(wingSymbol: string, atmSymbol: string, target: number): Promise<{ wingLong: number; atmShort: number }> {
     if (this.cfg.dryRun) {
       return {
         wingLong: Math.max(0, this.simPos.get(wingSymbol) ?? 0),
@@ -651,7 +735,7 @@ export class Bot {
       const find = (sym: string, side: string) => pos.find((p) => p.symbol === sym && p.side === side)?.size ?? 0;
       wingLong = find(wingSymbol, 'Buy');
       atmShort = find(atmSymbol, 'Sell');
-      if (wingLong >= this.cfg.qty - EPS) break;
+      if (wingLong >= target - EPS) break;
       await new Promise((r) => setTimeout(r, 1000));
     }
     return { wingLong, atmShort };
@@ -659,9 +743,12 @@ export class Bot {
 
   // ====================== ордер ======================
 
-  /** Лимитный IOC по цене price — все ордера входа. */
-  private limitIoc(rec: DayRecord, inst: Instrument, tag: string, side: Side, price: number, qty: number): Promise<OrderReport> {
-    const priceStr = fmtStep(price, inst.tickSize);
+  /**
+   * Лимитный IOC — все ордера входа. Цена — последний из разрешённых уровней: ордер проходит стакан
+   * от лучшей цены и дальше этого уровня не идёт.
+   */
+  private limitIoc(rec: DayRecord, inst: Instrument, tag: string, side: Side, levels: BookLevel[], qty: number): Promise<OrderReport> {
+    const priceStr = fmtStep(levels.at(-1)!.price, inst.tickSize);
     return this.execute(rec, {
       symbol: inst.symbol,
       type: inst.type,
@@ -671,6 +758,7 @@ export class Bot {
       orderType: 'Limit',
       priceStr,
       refPrice: Number(priceStr),
+      levels,
       qtyStr: fmtStep(qty, inst.qtyStep),
     });
   }
@@ -690,6 +778,8 @@ export class Bot {
       orderType: 'Limit' | 'Market';
       priceStr?: string;
       refPrice: number;
+      /** Увиденные уровни стакана в пределах лимитной цены (нет у рыночного ордера). */
+      levels?: BookLevel[];
       qtyStr: string;
       reduceOnly?: boolean;
     },
@@ -707,6 +797,7 @@ export class Bot {
       side,
       orderType: o.orderType,
       limitPrice: o.refPrice,
+      ...(o.levels ? { bestPrice: o.levels[0]!.price } : {}),
       qty: Number(qtyStr),
       orderLinkId,
       orderId: null,
@@ -734,14 +825,15 @@ export class Bot {
     };
 
     if (cfg.dryRun) {
-      rep.status = 'Filled';
-      rep.filledQty = rep.qty;
-      rep.avgPrice = rep.limitPrice;
+      const sim = o.levels ? walkBook(o.levels, rep.qty) : { filled: rep.qty, avgPrice: rep.limitPrice };
+      rep.status = sim.filled >= rep.qty - EPS ? 'Filled' : 'Cancelled';
+      rep.filledQty = sim.filled;
+      rep.avgPrice = sim.avgPrice;
       rep.note =
         o.orderType === 'Market'
           ? 'DRY_RUN: ордер не отправлен; условно считаем исполненным по увиденному bid, комиссия неизвестна (0)'
-          : 'DRY_RUN: ордер не отправлен; условно считаем исполненным по лимитной цене, комиссия неизвестна (0)';
-      this.simPos.set(inst.symbol, Number(((this.simPos.get(inst.symbol) ?? 0) + (side === 'Buy' ? rep.qty : -rep.qty)).toFixed(10)));
+          : 'DRY_RUN: ордер не отправлен; условно считаем исполненным по увиденному стакану, комиссия неизвестна (0)';
+      this.simPos.set(inst.symbol, Number(((this.simPos.get(inst.symbol) ?? 0) + (side === 'Buy' ? rep.filledQty : -rep.filledQty)).toFixed(10)));
       rec.orders.push(rep);
       this.store.save();
       log.debug('DRY_RUN: отправил бы ордер POST /v5/order/create', request);

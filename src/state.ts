@@ -14,6 +14,8 @@ export interface OrderReport {
   orderType: 'Limit' | 'Market';
   /** Лимитная цена; для рыночного ордера — bid, увиденный перед отправкой (для справки). */
   limitPrice: number;
+  /** Лучшая цена стакана перед отправкой: разница с avgPrice — проскальзывание. Нет у рыночных и старых ордеров. */
+  bestPrice?: number;
   qty: number;
   orderLinkId: string;
   orderId: string | null;
