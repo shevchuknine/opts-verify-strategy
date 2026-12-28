@@ -31,6 +31,7 @@ import {
   usableLevels,
   utcDay,
   walkBook,
+  wingsTooExpensive,
   wingStrike,
   type BookLevel,
   type OptType,
@@ -508,6 +509,7 @@ export class Bot {
   /**
    * Размер позиции: максимум (депозит / маржа на лот), урезанный до объёма, который
    * помещается в разрешённые уровни стакана по каждой из четырёх ног. Расчёт сохраняется в snapshot.sizing.
+   * По тем же стаканам проверяется цена крыльев (WING_MAX_ASK_SUM): это последнее чтение перед ордерами.
    */
   private async planSize(
     rec: DayRecord,
@@ -532,6 +534,14 @@ export class Bot {
         return { ...l, levels, depth: depthOf(levels) };
       }),
     );
+    // Пустой стакан крыла сюда не попадает: его отсечёт проверка глубины ниже.
+    const [callAsk, putAsk] = books.filter((b) => b.side === 'Buy').map((b) => b.levels[0]?.price);
+    if (callAsk !== undefined && putAsk !== undefined) {
+      rec.snapshot!.wingFilter = { callAsk, putAsk, askSum: r2(callAsk + putAsk), maxAskSum: cfg.wingMaxAskSum };
+      const expensive = wingsTooExpensive(callAsk, putAsk, cfg.wingMaxAskSum);
+      if (expensive) return { problem: expensive };
+    }
+
     const { qty, limitedBy } = sizeByDepth(maxQty, books, step);
     rec.snapshot!.sizing = {
       tradingDeposit: cfg.tradingDeposit,
