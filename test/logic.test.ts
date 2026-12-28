@@ -25,6 +25,7 @@ import {
   usableLevels,
   utcDay,
   walkBook,
+  wingsTooExpensive,
   wingStrike,
   type Fill,
   type Quote,
@@ -110,6 +111,12 @@ test('K0: ближайший страйк, при равенстве — мен�
   assert.equal(selectAtmStrike([], 65000), null);
   assert.equal(selectAtmStrike(STRIKES, 0), null);
   assert.equal(selectAtmStrike(STRIKES, NaN), null);
+});
+
+test('фильтр крыльев: ровно предел — вход, выше — причина пропуска', () => {
+  assert.equal(wingsTooExpensive(25, 40, 65), null);
+  assert.match(wingsTooExpensive(30, 40, 65)!, /сумма ask 70 \$ \(колл 30 \+ пут 40\), больше WING_MAX_ASK_SUM 65/);
+  assert.equal(wingsTooExpensive(0.1, 0.2, 0.3), null); // без ложного пропуска на плавающей точке
 });
 
 test('страйк крыла: ровно K0±distance', () => {

@@ -99,7 +99,7 @@ class FakeExchange {
 
 const baseCfg: Config = {
   apiKey: 'k', apiSecret: 's', baseUrl: '', entryTimeUtc: '05:45', entryMinutes: 345,
-  wingDistance: 1500, tradingDeposit: 500, marginPerLot: 25, bookLevelsAway: 0,
+  wingDistance: 1500, wingMaxAskSum: 65, tradingDeposit: 500, marginPerLot: 25, bookLevelsAway: 0,
   stateFile: '', logLevel: 'info',
 };
 
@@ -165,6 +165,37 @@ test('вход: свободных средств меньше депозита 
   const exact = new FakeExchange(deepBooks(), 500);
   await enter(exact, { bookLevelsAway: 2 });
   assert.equal(exact.sent[0]!.qty, '0.20');
+});
+
+test('вход: сумма ask крыльев ровно 65 — вход, 70 — пропуск без ордеров', async () => {
+  const withPutAsk = (price: number) => {
+    const books = deepBooks();
+    books[CW]!.asks = lv([25, 1], [500, 5]); // дальние уровни на фильтр не влияют
+    books[PW]!.asks = lv([price, 1]);
+    return new FakeExchange(books);
+  };
+  const equal = withPutAsk(40);
+  const rec = await enter(equal, { bookLevelsAway: 1 });
+  assert.equal(rec.phase, 'open');
+  assert.equal(equal.sent.length, 4);
+  const above = withPutAsk(45);
+  const skipped = await enter(above, { bookLevelsAway: 1 });
+  assert.equal(skipped.phase, 'skipped');
+  assert.match(skipped.skipReason!, /крылья дорогие: сумма ask 70/);
+  assert.deepEqual(skipped.snapshot!.wingFilter, { callAsk: 25, putAsk: 45, askSum: 70, maxAskSum: 65 });
+  assert.equal(above.sent.length, 0);
+});
+
+test('вход: фильтр крыльев смотрит на стакан, а не на более ранние котировки', async () => {
+  const ex = new FakeExchange(deepBooks());
+  const orig = ex.getOrderbook;
+  ex.getOrderbook = async (s, n) => {
+    if (s === CW) ex.books[CW]!.asks = lv([60, 1]);
+    return orig(s, n);
+  };
+  const rec = await enter(ex);
+  assert.match(rec.skipReason!, /сумма ask 70/);
+  assert.equal(ex.sent.length, 0);
 });
 
 test('вход: в стакане меньше минимального лота — пропуск без ордеров', async () => {
@@ -355,6 +386,9 @@ test('конфиг: депозит и маржа обязательны, уро�
   assert.deepEqual([c.tradingDeposit, c.marginPerLot, c.bookLevelsAway], [500, 25, 3]);
   const size = { TRADING_DEPOSIT: '500', MARGIN_PER_LOT: '25' };
   assert.equal(load(size).bookLevelsAway, 0);
+  assert.equal(load(size).wingMaxAskSum, 65);
+  assert.equal(load({ ...size, WING_MAX_ASK_SUM: '40' }).wingMaxAskSum, 40);
+  assert.throws(() => load({ ...size, WING_MAX_ASK_SUM: '0' }), /WING_MAX_ASK_SUM/);
   assert.throws(() => load({ MARGIN_PER_LOT: '25' }), /TRADING_DEPOSIT не задан/);
   assert.throws(() => load({ TRADING_DEPOSIT: '500' }), /MARGIN_PER_LOT не задан/);
   assert.throws(() => load({ TRADING_DEPOSIT: '20', MARGIN_PER_LOT: '25' }), /меньше MARGIN_PER_LOT/);

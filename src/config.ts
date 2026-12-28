@@ -8,6 +8,8 @@ export interface Config {
   entryTimeUtc: string;
   entryMinutes: number;
   wingDistance: number;
+  /** Предел суммы лучших ask двух крыльев, $ за 1 BTC: дороже — день пропускается, ровно предел — вход. */
+  wingMaxAskSum: number;
   /** Торговый депозит, $: из него считается максимальный размер позиции. */
   tradingDeposit: number;
   /** Маржа, $, которую выделяем на каждые 0.01 BTC позиции. */
@@ -72,6 +74,7 @@ export function loadConfig(envFile = '.env'): Config {
     entryTimeUtc,
     entryMinutes,
     wingDistance: num('WING_DISTANCE', e.WING_DISTANCE, 1500, { min: 1 }),
+    wingMaxAskSum: num('WING_MAX_ASK_SUM', e.WING_MAX_ASK_SUM, 65, { min: 1 }),
     tradingDeposit,
     marginPerLot,
     bookLevelsAway,

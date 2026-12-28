@@ -186,9 +186,19 @@ export function wingStrike(strikes: readonly number[], k0: number, distance: num
   return sorted[0] ?? null;
 }
 
-/** Можно ли купить крыло по этой котировке: ask есть и на нём есть объём. Предела цены нет. */
+/** Можно ли купить крыло по этой котировке: ask есть и на нём есть объём. Цену проверяет wingsTooExpensive. */
 export function isWingBuyable(q: Quote | undefined): boolean {
   return !!q && q.ask > 0 && q.askSize > 0;
+}
+
+/**
+ * Фильтр дорогих крыльев: причина пропуска, если сумма лучших ask выше maxSum, иначе null (ровно maxSum — вход).
+ * Цены — котировки за 1 BTC, от размера позиции не зависят.
+ */
+export function wingsTooExpensive(callAsk: number, putAsk: number, maxSum: number): string | null {
+  const sum = Number((callAsk + putAsk).toFixed(10));
+  if (sum <= maxSum) return null;
+  return `крылья дорогие: сумма ask ${sum} $ (колл ${callAsk} + пут ${putAsk}), больше WING_MAX_ASK_SUM ${maxSum} $`;
 }
 
 export function hasBid(q: Quote | undefined): boolean {
