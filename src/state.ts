@@ -1,5 +1,5 @@
-// Состояние по дням в локальном JSON-файле: защищает от повторного входа после перезапуска
-// и хранит накопленный итог. Запись атомарная (временный файл + переименование).
+// Состояние по дням в локальном JSON-файле: защищает от повторного входа после перезапуска.
+// Запись атомарная (временный файл + переименование).
 
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import type { OptType, Side } from './logic.ts';
@@ -53,8 +53,6 @@ export interface DayRecord {
 
 export interface State {
   version: 1;
-  cumulativePnl: number;
-  daysSettled: number;
   days: Record<string, DayRecord>;
 }
 
@@ -79,14 +77,15 @@ export class StateStore {
   state: State;
 
   constructor(private readonly path: string) {
-    this.state = { version: 1, cumulativePnl: 0, daysSettled: 0, days: {} };
+    this.state = { version: 1, days: {} };
     if (existsSync(path)) {
       // Повреждённый файл — намеренно фатальная ошибка: без состояния возможен повторный вход.
       const parsed = JSON.parse(readFileSync(path, 'utf8')) as State;
       if (parsed.version !== 1 || typeof parsed.days !== 'object' || parsed.days === null) {
         throw new Error(`Файл состояния ${path} имеет неизвестный формат`);
       }
-      this.state = parsed;
+      // Только известные поля: удалённые из формата (cumulativePnl, daysSettled) исчезнут при следующей записи.
+      this.state = { version: 1, days: parsed.days };
     }
   }
 

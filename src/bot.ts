@@ -178,8 +178,6 @@ export class Bot {
     log.info('Состояние', {
       file: this.cfg.stateFile,
       daysRecorded: Object.keys(s.days).length,
-      daysSettled: s.daysSettled,
-      cumulativePnl: r2(s.cumulativePnl),
     });
 
     const live = (await api.getBtcOptionInstruments()).filter((i) => i.status === 'Trading' && i.deliveryTime > api.now());
@@ -976,7 +974,6 @@ export class Bot {
       rec.phase = 'settled';
       rec.dayPnl = 0;
       rec.notes.push('исполненных ордеров не оказалось — рассчитывать нечего');
-      this.store.state.daysSettled++;
       this.store.save();
       this.emitSummary(rec);
       return true;
@@ -1050,8 +1047,6 @@ export class Bot {
     };
     rec.dayPnl = r2(res.pnl);
     rec.phase = 'settled';
-    this.store.state.cumulativePnl = r2(this.store.state.cumulativePnl + res.pnl);
-    this.store.state.daysSettled++;
     this.store.save();
 
     // Одна строка итога; выплаты по ногам и сверка целиком — в DEBUG и в DAY_SUMMARY.settlement.
@@ -1065,10 +1060,7 @@ export class Bot {
     parts.push(`кредит ${r2(res.netCredit)} $`, `комиссии ${r2(res.tradeFees)} $`);
     if (exchange) parts.push(`расхождение с журналом биржи ${exchange.diffVsComputedPnl} $`);
     log.debug(`РАСЧЁТ ${rec.day} (полностью)`, rec.settlement);
-    log.info(
-      `ИТОГ ДНЯ ${rec.day}: ${rec.dayPnl} $ (${parts.join(', ')}); ` +
-        `накопленный итог: ${this.store.state.cumulativePnl} $ за ${this.store.state.daysSettled} дн.`,
-    );
+    log.info(`ИТОГ ДНЯ ${rec.day}: ${rec.dayPnl} $ (${parts.join(', ')})`);
     this.emitSummary(rec);
     return true;
   }
@@ -1084,8 +1076,6 @@ export class Bot {
       entry: rec.entry,
       settlement: rec.settlement,
       dayPnl: rec.dayPnl,
-      cumulativePnl: this.store.state.cumulativePnl,
-      daysSettled: this.store.state.daysSettled,
       notes: rec.notes,
       errors: rec.errors,
     });
